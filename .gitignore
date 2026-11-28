@@ -293,6 +293,8 @@ build/
 !CONTRIBUTING.md
 !LICENSE.md
 !STAR_HISTORY.md
+!AGENTS.md
+!TODO.md
 !docs/*.md
 
 # 临时配置文件

@@ -14,14 +14,14 @@ AUTO_REPLY:
     port: 8080     # Web服务端口
     timeout: 10
     url: http://localhost:8080/xianyu/reply  # 修复URL地址
-  default_message: 亲爱的"{send_user_name}" 老板你好！所有宝贝都可以拍，秒发货的哈~不满意的话可以直接申请退款哈~
+  default_message: 老板你好！在售学习参考资料均可直接拍下，付款后自动秒发网盘链接~虚拟电子资料一经发出不支持无理由退换，拍前有疑问可留言咨询哈~
   enabled: true
   max_retry: 3
   retry_interval: 5
 ITEM_DETAIL:
   auto_fetch:
-    enabled: true  # 是否启用自动获取商品详情
-    api_url: https://selfapi.zhinianboke.com/api/getItemDetail  # 外部API地址
+    enabled: true  # 是否启用自动获取商品详情（浏览器/Mtop 直连，不再经第三方服务器）
+    # api_url: 第三方外部接口已弃用并默认移除；如确需兜底可手动填入
     timeout: 30  # 请求超时时间（秒）
     max_concurrent: 3  # 最大并发请求数
     retry_delay: 0.5  # 请求间隔（秒）

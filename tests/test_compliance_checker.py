@@ -1,0 +1,50 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from app.services.compliance_checker import ComplianceChecker
+
+
+class ComplianceCheckerTests(unittest.TestCase):
+    def setUp(self):
+        self.c = ComplianceChecker()
+
+    def test_green_passes(self):
+        r = self.c.check("小学生练字字帖排版工具", "纯HTML5前端学习工程", mode="strict")
+        self.assertEqual(r.risk_level, "GREEN")
+        self.assertFalse(r.blocked)
+
+    def test_red_blocks_in_strict_only(self):
+        r = self.c.check("比特币挖矿教程 矿机配置", mode="strict")
+        self.assertEqual(r.risk_level, "RED")
+        self.assertTrue(r.blocked)
+        self.assertFalse(self.c.check("比特币挖矿教程", mode="warn").blocked)
+        self.assertEqual(self.c.check("比特币挖矿教程", mode="off").hits, [])
+
+    def test_yellow_detected_and_sanitized(self):
+        r = self.c.check("网赚暴利项目揭秘", mode="strict")
+        self.assertEqual(r.risk_level, "YELLOW")
+        clean = self.c.sanitize("网赚暴利项目揭秘")
+        self.assertEqual(self.c.check(clean, mode="strict").risk_level, "GREEN")
+
+    def test_whitespace_evasion_and_wechat(self):
+        self.assertEqual(self.c.check("外 挂 工具").risk_level, "RED")
+        self.assertEqual(self.c.check("拍下加微信领取").risk_level, "RED")
+
+    def test_custom_wordlist_roundtrip(self):
+        class StubDB:
+            def __init__(self):
+                self.data = {}
+
+            def get_system_setting(self, k):
+                return self.data.get(k)
+
+            def set_system_setting(self, k, v, desc=""):
+                self.data[k] = v
+
+        db = StubDB()
+        ComplianceChecker.save_custom_wordlist(db, ["自定义红词"], ["自定义黄词"], {"自定义黄词": "合规词"})
+        loaded = ComplianceChecker.from_settings(db)
+        self.assertEqual(loaded.check("测试自定义红词").risk_level, "RED")
+        self.assertEqual(loaded.check("测试自定义黄词").risk_level, "YELLOW")
+        self.assertIn("合规词", loaded.sanitize("测试自定义黄词"))

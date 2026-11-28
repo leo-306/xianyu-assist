@@ -385,6 +385,28 @@ logger.info("已注册物流报价解析路由")
 app.include_router(create_logistics_agent_router(get_current_user, db_manager))
 logger.info("已注册物流 Agent 路由")
 
+# 对外标准 OpenAPI（/api/v1/open/*）与后台管理路由
+from app.services.open_api_store import OpenApiStore
+from app.services.item_lifecycle import XianyuItemLifecycleService
+from app.services.shelf_scheduler import ShelfScheduler
+from app.routers.open_api import create_open_api_router, create_open_api_admin_router
+
+open_api_store = OpenApiStore(db_manager)
+open_api_store.ensure_tables()
+item_lifecycle_service = XianyuItemLifecycleService(db_manager)
+shelf_scheduler = ShelfScheduler(db_manager, open_api_store, item_lifecycle_service)
+app.include_router(create_open_api_router(
+    db_manager, open_api_store, item_lifecycle_service,
+    verify_token=lambda creds: verify_token(creds)))
+app.include_router(create_open_api_admin_router(
+    db_manager, open_api_store, item_lifecycle_service, shelf_scheduler, get_current_user))
+logger.info("已注册 OpenAPI 路由: /api/v1/open")
+
+
+@app.on_event("startup")
+async def _start_shelf_scheduler():
+    shelf_scheduler.start()
+
 # 初始化文件日志收集器
 setup_file_logging()
 
@@ -5661,6 +5683,22 @@ def preview_product_delete_rule(
             "success": True,
             "data": product_automation.preview_delete_rule(
                 current_user["user_id"], rule_id
+            ),
+        }
+    except Exception as error:
+        _raise_product_automation_error(error)
+
+
+@app.post("/product-automation/delete-rules/{rule_id}/execute")
+async def execute_product_delete_rule(
+    rule_id: int,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    try:
+        return {
+            "success": True,
+            "data": await product_automation.execute_delete_rule(
+                current_user["user_id"], rule_id, item_lifecycle_service
             ),
         }
     except Exception as error:

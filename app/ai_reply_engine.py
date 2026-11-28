@@ -121,7 +121,7 @@ class AIReplyEngine:
         model_name = settings.get('model_name', '').lower()
         return 'gemini' in model_name
 
-    def _call_dashscope_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_dashscope_api(self, settings: dict, messages: list, max_tokens: int = 800, temperature: float = 0.7) -> str:
         """调用DashScope API"""
         base_url = settings['base_url']
         if '/apps/' in base_url:
@@ -163,7 +163,7 @@ class AIReplyEngine:
         else:
             raise RuntimeError("DashScope API响应格式错误")
 
-    def _call_gemini_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_gemini_api(self, settings: dict, messages: list, max_tokens: int = 800, temperature: float = 0.7) -> str:
         """
         调用Google Gemini REST API (v1beta)
         """
@@ -217,7 +217,7 @@ class AIReplyEngine:
             logger.error(f"Gemini API 响应格式错误: {type(e).__name__}")
             raise RuntimeError("Gemini API 响应格式错误")
 
-    def _call_openai_api(self, client: OpenAI, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_openai_api(self, client: OpenAI, settings: dict, messages: list, max_tokens: int = 800, temperature: float = 0.7) -> str:
         """调用OpenAI兼容API"""
         try:
             logger.info(f"调用OpenAI API: model={settings['model_name']}, base_url={settings.get('base_url', 'default')}")
@@ -275,8 +275,8 @@ class AIReplyEngine:
 
         return content.strip()
 
-    # 预算上限。推理模型的思维链动辄上千 token，卡太死就只剩思考、没有正文。
-    MAX_TOKENS_FLOOR = 200
+    # 预算上限。推理模型（如 deepseek-v4.1-flash）的思维链常需数百 token，下限设为 800 避免首次即触发 ReasoningBudgetExhausted 重试。
+    MAX_TOKENS_FLOOR = 800
     MAX_TOKENS_CEILING = 8000
 
     def _resolve_max_tokens(self, settings: dict) -> int:

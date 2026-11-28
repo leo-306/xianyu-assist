@@ -65,6 +65,7 @@ RUN apt-get update && \
         ca-certificates \
         fonts-dejavu-core \
         fonts-liberation \
+        fonts-noto-cjk \
         libgl1 \
         libglib2.0-0 \
         xvfb \

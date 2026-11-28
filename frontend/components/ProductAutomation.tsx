@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import PublishCenter from './PublishCenter';
 import {
   Archive,
   CheckCircle2,
@@ -31,6 +32,7 @@ import {
   deleteProductDeleteRule,
   deleteProductFilterRule,
   deleteProductMaterial,
+  executeProductDeleteRule,
   getAccountDetails,
   getProductAutomationRuns,
   getProductDeleteRules,
@@ -54,12 +56,13 @@ import {
   SectionHeader,
 } from './ui';
 
-type TabKey = 'materials' | 'filters' | 'delete' | 'repairs';
+type TabKey = 'publish' | 'materials' | 'filters' | 'delete' | 'repairs';
 
 const tabs: Array<{ id: TabKey; label: string; icon: React.ElementType }> = [
+  { id: 'publish', label: '发布中心', icon: Workflow },
   { id: 'materials', label: '素材库', icon: Archive },
   { id: 'filters', label: '筛选规则', icon: Search },
-  { id: 'delete', label: '删除计划', icon: Trash2 },
+  { id: 'delete', label: '低曝光下架/重发', icon: Trash2 },
   { id: 'repairs', label: '补偿任务', icon: ShieldCheck },
 ];
 
@@ -85,6 +88,7 @@ const emptyDeleteForm = {
   skip_reply_activity: true,
   skip_order_activity: true,
   enabled: false,
+  execution_mode: 'dry_run' as 'dry_run' | 'downshelf' | 'downshelf_reshelf',
 };
 
 const splitKeywords = (value: string) => (
@@ -107,14 +111,15 @@ const normalizeImage = (value?: string) => {
 
 const taskNames: Record<string, string> = {
   material_filter: '素材筛选',
-  delete_preview: '删除预演',
+  delete_preview: '下架预演',
+  stale_shelf_plan: '低曝光下架/重发',
   published_id_repair: '商品 ID 回写',
   short_link_repair: '链接修复',
   card_compensation: '卡券补偿',
 };
 
 const ProductAutomation: React.FC = () => {
-  const [activeTab, setActiveTab] = useState<TabKey>('materials');
+  const [activeTab, setActiveTab] = useState<TabKey>('publish');
   const [accounts, setAccounts] = useState<AccountDetail[]>([]);
   const [materials, setMaterials] = useState<ProductMaterial[]>([]);
   const [filterRules, setFilterRules] = useState<ProductFilterRule[]>([]);
@@ -309,6 +314,7 @@ const ProductAutomation: React.FC = () => {
       skip_reply_activity: rule.skip_reply_activity,
       skip_order_activity: rule.skip_order_activity,
       enabled: rule.enabled,
+      execution_mode: rule.execution_mode || 'dry_run',
     });
   };
 
@@ -328,14 +334,14 @@ const ProductAutomation: React.FC = () => {
         skip_reply_activity: deleteForm.skip_reply_activity,
         skip_order_activity: deleteForm.skip_order_activity,
         enabled: deleteForm.enabled,
-        execution_mode: 'dry_run',
+        execution_mode: deleteForm.execution_mode,
       });
       setDeleteRules((current) => {
         const withoutSameAccount = current.filter((item) => item.cookie_id !== saved.cookie_id);
         return [saved, ...withoutSameAccount];
       });
       setDeleteForm({ ...emptyDeleteForm, cookie_id: deleteForm.cookie_id });
-      notify('删除预演计划已保存', 'success');
+      notify('低曝光下架/重发计划已保存', 'success');
     } catch (error) {
       notify(`计划保存失败：${(error as Error).message}`, 'error');
     } finally {
@@ -351,7 +357,25 @@ const ProductAutomation: React.FC = () => {
       setRuns(await getProductAutomationRuns());
       notify(result.summary, 'info');
     } catch (error) {
-      notify(`删除预演失败：${(error as Error).message}`, 'error');
+      notify(`预演失败：${(error as Error).message}`, 'error');
+    } finally {
+      setBusyKey('');
+    }
+  };
+
+  const runDeleteExecute = async (rule: ProductDeleteRule) => {
+    if (rule.execution_mode !== 'dry_run') {
+      const modeText = rule.execution_mode === 'downshelf_reshelf' ? '串行下架并重新上架' : '串行自动下架';
+      if (!await confirmAction(`确定按计划「${rule.name}」真实执行${modeText}吗？（每件间隔 8~20 秒，遇风控自动熔断）`, { title: '执行低曝光计划', confirmLabel: '开始执行' })) return;
+    }
+    setBusyKey(`delete-exec-${rule.id}`);
+    try {
+      const result = await executeProductDeleteRule(rule.id);
+      setPreview(result);
+      setRuns(await getProductAutomationRuns());
+      notify(result.summary, 'success');
+    } catch (error) {
+      notify(`执行失败：${(error as Error).message}`, 'error');
     } finally {
       setBusyKey('');
     }
@@ -412,6 +436,8 @@ const ProductAutomation: React.FC = () => {
         items={tabs}
         ariaLabel="商品自动化功能"
       />
+
+      {activeTab === 'publish' && <PublishCenter />}
 
       {activeTab === 'materials' && (
         <section className="space-y-4">
@@ -722,17 +748,17 @@ const ProductAutomation: React.FC = () => {
         <section className="space-y-5">
           <NoticeBanner
             type="warning"
-            message="当前执行模式固定为 dry-run，只生成候选记录，不会删除闲鱼商品或本地商品。"
+            message="默认安全模式为 dry_run（仅预演候选商品）；切换为真实下架或下架重发时，系统将按 8~20 秒随机间隔串行执行并接入风控熔断保护。"
           />
 
           <div className="section-panel">
             <SectionHeader
-              title={deleteForm.id ? '编辑删除预演计划' : '新建删除预演计划'}
-              description="按上架时长筛选候选商品，并自动排除近期有回复或订单活动的商品。"
+              title={deleteForm.id ? '编辑低曝光商品下架/重发计划' : '新建低曝光商品下架/重发计划'}
+              description="按上架时长筛选长期无曝光/无成单商品，自动排除近期有回复或订单活动的在售商品。"
               icon={Trash2}
             />
             <div className="p-4">
-              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-4">
+              <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-5">
               <label className="text-xs font-bold text-gray-600">
                 账号
                 <select
@@ -765,7 +791,7 @@ const ProductAutomation: React.FC = () => {
                 />
               </label>
               <label className="text-xs font-bold text-gray-600">
-                每日候选上限
+                每日处理上限
                 <input
                   type="number"
                   min="1"
@@ -774,6 +800,18 @@ const ProductAutomation: React.FC = () => {
                   onChange={(event) => setDeleteForm({ ...deleteForm, daily_limit: event.target.value })}
                   className="ios-input mt-1.5 w-full rounded-md px-3 py-2.5 text-sm"
                 />
+              </label>
+              <label className="text-xs font-bold text-gray-600">
+                执行模式
+                <select
+                  value={deleteForm.execution_mode}
+                  onChange={(event) => setDeleteForm({ ...deleteForm, execution_mode: event.target.value as any })}
+                  className="ios-input mt-1.5 w-full rounded-md px-3 py-2.5 text-sm"
+                >
+                  <option value="dry_run">安全预演（dry_run）</option>
+                  <option value="downshelf">真实自动下架</option>
+                  <option value="downshelf_reshelf">自动下架并重新上架</option>
+                </select>
               </label>
             </div>
               <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-gray-100 pt-4">
@@ -823,8 +861,8 @@ const ProductAutomation: React.FC = () => {
 
           <div className="section-panel">
             <SectionHeader
-              title="删除预演计划"
-              description="所有计划均只生成候选结果，需在预演结果中人工核对。"
+              title="低曝光商品下架/重发计划"
+              description="可先点击放大镜预演候选商品，确认无误后再按计划模式执行。"
               actions={<span className="text-xs font-medium text-gray-500">{deleteRules.length} 条</span>}
             />
             <div className="divide-y divide-gray-100">
@@ -840,19 +878,36 @@ const ProductAutomation: React.FC = () => {
                   {rule.skip_reply_activity ? '排除自动回复活动' : '不检查自动回复'} · {rule.skip_order_activity ? '排除订单' : '不检查订单'}
                 </div>
                 <div>
-                  <span className="rounded bg-amber-50 px-2 py-1 text-xs font-bold text-amber-700">DRY-RUN</span>
+                  <span className={`rounded px-2 py-1 text-xs font-bold ${
+                    rule.execution_mode === 'dry_run'
+                      ? 'bg-amber-50 text-amber-700'
+                      : 'bg-emerald-50 text-emerald-700'
+                  }`}>
+                    {rule.execution_mode === 'downshelf' ? '真实下架' : rule.execution_mode === 'downshelf_reshelf' ? '下架重发' : 'DRY-RUN'}
+                  </span>
                   <div className="mt-2 text-xs text-gray-500">{formatDate(rule.last_run_at)}</div>
                 </div>
                 <div className="flex justify-end gap-1">
                   <button
                     type="button"
-                    title="执行预演"
+                    title="预演候选商品"
                     disabled={busyKey === `delete-preview-${rule.id}`}
                     onClick={() => void runDeletePreview(rule)}
                     className="rounded p-2 text-amber-700 hover:bg-amber-50 disabled:opacity-50"
                   >
                     {busyKey === `delete-preview-${rule.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSearch className="h-4 w-4" />}
                   </button>
+                  {rule.execution_mode !== 'dry_run' && (
+                    <button
+                      type="button"
+                      title="执行下架/重发计划"
+                      disabled={busyKey === `delete-exec-${rule.id}`}
+                      onClick={() => void runDeleteExecute(rule)}
+                      className="rounded p-2 text-emerald-700 hover:bg-emerald-50 disabled:opacity-50"
+                    >
+                      {busyKey === `delete-exec-${rule.id}` ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+                    </button>
+                  )}
                   <button type="button" title="编辑计划" onClick={() => editDeleteRule(rule)} className="rounded p-2 text-gray-500 hover:bg-gray-100">
                     <Pencil className="h-4 w-4" />
                   </button>
@@ -862,7 +917,7 @@ const ProductAutomation: React.FC = () => {
                 </div>
                 </div>
               ))}
-              {deleteRules.length === 0 && <EmptyState compact title="暂无删除计划" description="创建计划后可先预演候选商品，不会直接执行删除。" icon={Trash2} />}
+              {deleteRules.length === 0 && <EmptyState compact title="暂无低曝光计划" description="创建计划后默认处于安全预演模式（dry_run），也可切换为真实下架或重发。" icon={Trash2} />}
             </div>
           </div>
         </section>

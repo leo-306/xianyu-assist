@@ -3567,7 +3567,20 @@ class XianyuLive:
                         del self._item_detail_cache[item_id]
                         logger.warning(f"缓存已过期，删除: {item_id}")
 
-            # 2. 尝试使用浏览器获取商品详情
+            # 2. 优先使用项目自带的 Mtop 直连详情接口 mtop.taobao.idle.pc.detail（免浏览器、免第三方服务器）
+            try:
+                mtop_res = await self.get_item_info(str(item_id))
+                if isinstance(mtop_res, dict):
+                    item_do = (mtop_res.get("data") or {}).get("itemDO") or {}
+                    mtop_desc = str(item_do.get("desc") or item_do.get("title") or "").strip()
+                    if mtop_desc:
+                        await self._add_to_item_cache(item_id, mtop_desc)
+                        logger.info(f"成功通过 Mtop 直连获取商品详情: {item_id}, 长度: {len(mtop_desc)}")
+                        return mtop_desc
+            except Exception as mtop_err:
+                logger.debug(f"Mtop 直连获取商品详情未命中，回退浏览器: {item_id}, {self._safe_str(mtop_err)}")
+
+            # 3. 尝试使用浏览器获取商品详情
             detail_from_browser = await self._fetch_item_detail_from_browser(item_id)
             if detail_from_browser:
                 # 保存到缓存（带大小限制）

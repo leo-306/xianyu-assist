@@ -266,7 +266,7 @@ export interface ProductDeleteRule {
   skip_reply_activity: boolean;
   skip_order_activity: boolean;
   enabled: boolean;
-  execution_mode: 'dry_run';
+  execution_mode: 'dry_run' | 'downshelf' | 'downshelf_reshelf';
   last_run_at?: string;
   last_run_status?: string;
   created_at?: string;

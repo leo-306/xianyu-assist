@@ -1,0 +1,856 @@
+"""对外标准 OpenAPI 路由组 ``/api/v1/open/*`` 与后台管理路由 ``/api/open-api/*``（API-3）。"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import functools
+import json
+import random
+import uuid
+from typing import Any, Callable, Dict, Generic, List, Literal, Optional, TypeVar
+
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from app.services import item_publisher
+from app.services.compliance_checker import ComplianceChecker
+from app.services.item_lifecycle import LifecycleError, RiskBlockedError, XianyuItemLifecycleService
+from app.services.open_api_auth import create_open_api_auth
+from app.services.open_api_store import OpenApiStore
+from app.services.pre_publish_pipeline import (
+    AIProviderOverride,
+    CardThemeLiteral,
+    ComplianceRejectedError,
+    PrePublishPipelineConfig,
+)
+from app.services.shelf_scheduler import ShelfScheduler
+from utils.risk_control import registry as risk_registry
+
+T = TypeVar("T")
+TAG_ITEMS = "OpenAPI - Items & Shelf"
+TAG_ACCOUNTS = "OpenAPI - Accounts & Tasks"
+
+
+# ----------------------------------------------------------------- models
+class Envelope(BaseModel, Generic[T]):
+    success: bool = True
+    code: str = "OK"
+    message: str = "操作成功"
+    data: Optional[T] = None
+
+
+class PipelineInlineIn(BaseModel):
+    """内联流水线覆盖参数（未传字段继承预设 profile_id 或默认值 raw/provided）。"""
+
+    compliance_mode: Optional[Literal["strict", "warn", "off"]] = None
+    title_mode: Optional[Literal["raw", "template", "ai"]] = None
+    description_mode: Optional[Literal["raw", "template", "ai"]] = None
+    cover_mode: Optional[Literal["provided", "template_card", "ai_card"]] = None
+    ai_provider_override: Optional[AIProviderOverride] = None
+    title_prompt_template: Optional[str] = None
+    description_prompt_template: Optional[str] = None
+    title_template: Optional[str] = None
+    append_footer_template: Optional[str] = None
+    card_theme: Optional[CardThemeLiteral] = None
+
+
+class CategoryIn(BaseModel):
+    cat_id: str = "50023914"
+    cat_name: str = "电子资料"
+    channel_cat_id: str = "202036301"
+
+
+class LocationIn(BaseModel):
+    prov: str
+    city: str
+    area: str
+    division_id: int
+    gps: str
+    poi_id: str
+    poi_name: str
+
+
+class DeliveryBindIn(BaseModel):
+    enabled: bool = True
+    card_type: Literal["text"] = "text"
+    content: str = Field(default="", description="发货内容，如网盘链接+提取码")
+
+
+class PrepareItemRequest(BaseModel):
+    cookie_id: str = ""
+    title: str
+    description: str = ""
+    images: List[str] = Field(default_factory=list)
+    profile_id: Optional[int] = None
+    pipeline: Optional[PipelineInlineIn] = None
+
+
+class CreateItemOpenRequest(BaseModel):
+    cookie_id: str
+    publish_immediately: bool = True
+    title: str
+    description: str = ""
+    price: float = Field(gt=0)
+    orig_price: float = 0
+    quantity: int = Field(default=1, ge=1)
+    free_shipping: bool = True
+    category: Optional[CategoryIn] = None
+    location: Optional[LocationIn] = None
+    images: List[str] = Field(default_factory=list, description="URL / Base64 / 允许目录内本地路径")
+    delivery_bind: Optional[DeliveryBindIn] = None
+    profile_id: Optional[int] = None
+    pipeline: Optional[PipelineInlineIn] = Field(
+        default=None, description="内联流水线配置（可独立控制合规、标题、正文、封面图开关）"
+    )
+
+
+class ComplianceHit(BaseModel):
+    word: str
+    level: Literal["RED", "YELLOW"]
+
+
+class ComplianceInfo(BaseModel):
+    risk_level: Literal["GREEN", "YELLOW", "RED"]
+    hits: List[ComplianceHit] = Field(default_factory=list)
+
+
+class PrepareItemData(BaseModel):
+    final_title: str
+    final_description: str
+    cover_preview_base64: Optional[str] = None
+    compliance: ComplianceInfo
+    warnings: List[str] = Field(default_factory=list)
+
+
+class CreateItemData(BaseModel):
+    item_id: Optional[str] = None
+    item_url: Optional[str] = None
+    listing_status: str
+    final_title: str
+    final_description: str
+    uploaded_images: List[str] = Field(default_factory=list)
+    compliance: ComplianceInfo
+    delivery_rule_id: Optional[int] = None
+    card_id: Optional[int] = None
+    catalog_id: Optional[int] = None
+    warnings: List[str] = Field(default_factory=list)
+
+
+class CookieOnly(BaseModel):
+    cookie_id: str
+
+
+class ReshelfRequest(BaseModel):
+    cookie_id: str
+    title: Optional[str] = None
+    description: Optional[str] = None
+    price: Optional[float] = Field(default=None, gt=0)
+    images: List[str] = Field(default_factory=list)
+    profile_id: Optional[int] = None
+    pipeline: Optional[PipelineInlineIn] = None
+
+
+class EditItemRequest(BaseModel):
+    cookie_id: str
+    title: Optional[str] = None
+    description: Optional[str] = None
+    price: Optional[float] = Field(default=None, gt=0)
+    images: List[str] = Field(default_factory=list)
+
+
+class ShelfResult(BaseModel):
+    item_id: str
+    listing_status: Optional[str] = None
+    item_status: Optional[str] = None
+    already_polished: Optional[bool] = None
+    message: Optional[str] = None
+
+
+class RenderCardSpec(BaseModel):
+    title: str
+    subtitle: Optional[str] = None
+    bullets: List[str] = Field(default_factory=list)
+    theme: CardThemeLiteral = "warm_paper"
+
+
+class UploadMediaRequest(BaseModel):
+    cookie_id: str
+    source: Optional[str] = Field(default=None, description="URL / Base64 / 本地路径；与 render_card 二选一")
+    render_card: Optional[RenderCardSpec] = Field(default=None, description="渲染本地知识卡片并上传闲鱼 CDN")
+
+
+class UploadMediaData(BaseModel):
+    url: str
+    widthSize: int
+    heightSize: int
+
+
+class AccountInfo(BaseModel):
+    cookie_id: str
+    nickname: str = ""
+    remark: str = ""
+    enabled: bool = True
+    online: bool = False
+    risk_blocked: bool = False
+    risk_remaining_seconds: int = 0
+
+
+class ItemInfo(BaseModel):
+    item_id: str
+    cookie_id: str
+    title: str = ""
+    description: str = ""
+    price: str = ""
+    image: str = ""
+    category: str = ""
+    listing_status: str = "on_sale"
+    browse_count: Optional[int] = None
+    want_count: Optional[int] = None
+    updated_at: str = ""
+
+
+class ItemListData(BaseModel):
+    total: int
+    page: int
+    page_size: int
+    items: List[ItemInfo]
+
+
+class BatchShelfRequest(BaseModel):
+    cookie_id: str
+    action: Literal["downshelf", "reshelf", "polish"]
+    item_ids: List[str] = Field(min_length=1, max_length=200)
+    min_delay_sec: float = Field(default=8, ge=8)
+    max_delay_sec: float = Field(default=20, ge=8)
+
+
+class TaskItemDetail(BaseModel):
+    item_id: str
+    success: bool
+    listing_status: Optional[str] = None
+    item_status: Optional[str] = None
+    already_polished: Optional[bool] = None
+    message: Optional[str] = None
+    error: Optional[str] = None
+    ret: List[str] = Field(default_factory=list)
+
+
+class TaskData(BaseModel):
+    task_id: str
+    status: Literal["queued", "running", "completed", "aborted_by_risk"]
+    action: str
+    total: int
+    done: int
+    details: List[TaskItemDetail] = Field(default_factory=list)
+
+
+class ProfileIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+    description: str = ""
+    config: PrePublishPipelineConfig = PrePublishPipelineConfig()
+
+
+class ProfileOut(BaseModel):
+    id: int
+    name: str
+    description: str = ""
+    config: PrePublishPipelineConfig
+
+
+# ----------------------------------------------------------------- helpers
+def ok(data: Any = None, message: str = "操作成功") -> Dict[str, Any]:
+    return {"success": True, "code": "OK", "message": message, "data": data}
+
+
+def err(code: str, message: str, status: int, data: Any = None) -> JSONResponse:
+    return JSONResponse(status_code=status, content={"success": False, "code": code, "message": message, "data": data})
+
+
+def _error_response(exc: Exception) -> JSONResponse:
+    if isinstance(exc, ComplianceRejectedError):
+        return err("COMPLIANCE_REJECTED", str(exc), 422, {"hits": exc.report.hits})
+    if isinstance(exc, LifecycleError):
+        data: Dict[str, Any] = {"ret": exc.ret}
+        data.update(exc.extra)
+        return err(exc.code, str(exc), exc.http_status, data)
+    if isinstance(exc, ValueError):
+        return err("VALIDATION_ERROR", str(exc), 422)
+    raise exc
+
+
+def safe(fn: Callable) -> Callable:
+    @functools.wraps(fn)
+    async def wrapper(*a, **kw):
+        try:
+            return await fn(*a, **kw)
+        except (LifecycleError, ComplianceRejectedError, ValueError) as exc:
+            return _error_response(exc)
+    return wrapper
+
+
+class BatchTaskManager:
+    def __init__(self):
+        self.tasks: Dict[str, Dict[str, Any]] = {}
+
+    def create(self, svc: XianyuItemLifecycleService, req: BatchShelfRequest) -> Dict[str, Any]:
+        tid = uuid.uuid4().hex[:12]
+        t = {
+            "task_id": tid,
+            "status": "queued",
+            "action": req.action,
+            "total": len(req.item_ids),
+            "done": 0,
+            "details": [],
+        }
+        self.tasks[tid] = t
+        asyncio.get_running_loop().create_task(self._run(svc, req, t))
+        return t
+
+    async def _run(self, svc: XianyuItemLifecycleService, req: BatchShelfRequest, t: Dict[str, Any]):
+        t["status"] = "running"
+        lo, hi = sorted((req.min_delay_sec, req.max_delay_sec))
+        for idx, item_id in enumerate(req.item_ids):
+            try:
+                if req.action == "downshelf":
+                    r = await svc.downshelf_item(req.cookie_id, item_id)
+                elif req.action == "reshelf":
+                    r = await svc.reshelf_item(req.cookie_id, item_id)
+                else:
+                    r = await svc.polish_item(req.cookie_id, item_id)
+                t["details"].append({"item_id": item_id, "success": True, **r})
+            except RiskBlockedError as exc:
+                t["details"].append({"item_id": item_id, "success": False, "error": str(exc)})
+                for rest in req.item_ids[idx + 1:]:
+                    t["details"].append({"item_id": rest, "success": False, "error": "风控熔断，已跳过"})
+                t["status"] = "aborted_by_risk"
+                return
+            except LifecycleError as exc:
+                t["details"].append({"item_id": item_id, "success": False, "error": str(exc), "ret": exc.ret})
+            except Exception as exc:
+                t["details"].append({"item_id": item_id, "success": False, "error": str(exc)})
+            t["done"] = idx + 1
+            if idx < len(req.item_ids) - 1:
+                await asyncio.sleep(random.uniform(lo, hi))
+        t["status"] = "completed"
+
+
+# ----------------------------------------------------------------- open router
+def create_open_api_router(
+    db, store: OpenApiStore, lifecycle: XianyuItemLifecycleService, verify_token: Callable
+) -> APIRouter:
+    auth = create_open_api_auth(store, verify_token)
+    router = APIRouter(prefix="/api/v1/open", dependencies=[Depends(auth)])
+    batches = BatchTaskManager()
+
+    def _need_account(cookie_id: str) -> None:
+        if not db.get_cookie(cookie_id):
+            raise ValueError(f"账号 {cookie_id} 不存在")
+
+    @router.get(
+        "/accounts",
+        tags=[TAG_ACCOUNTS],
+        response_model=Envelope[List[AccountInfo]],
+        summary="列出闲鱼账号、在线与风控状态",
+    )
+    async def list_accounts():
+        from XianyuAutoAsync import XianyuLive
+
+        out = []
+        for cid in db.get_all_cookies().keys():
+            d = db.get_cookie_details(cid) or {}
+            g = risk_registry.get(cid)
+            out.append(
+                AccountInfo(
+                    cookie_id=cid,
+                    nickname=d.get("nickname", ""),
+                    remark=d.get("remark", ""),
+                    enabled=db.get_cookie_status(cid),
+                    online=XianyuLive.get_instance(cid) is not None,
+                    risk_blocked=g.is_blocked,
+                    risk_remaining_seconds=g.remaining_seconds,
+                )
+            )
+        return ok(out)
+
+    @router.get(
+        "/profiles",
+        tags=[TAG_ACCOUNTS],
+        response_model=Envelope[List[ProfileOut]],
+        summary="列出流水线预设",
+    )
+    async def list_profiles():
+        return ok(
+            [
+                ProfileOut(
+                    id=p["id"],
+                    name=p["name"],
+                    description=p.get("description", ""),
+                    config=PrePublishPipelineConfig(**(p.get("config") or {})),
+                )
+                for p in store.list_profiles()
+            ]
+        )
+
+    @router.get("/items", tags=[TAG_ITEMS], response_model=Envelope[ItemListData], summary="查询商品列表")
+    @safe
+    async def list_items(
+        cookie_id: str = Query(...),
+        status: Literal["on_sale", "off_shelf", "all"] = "all",
+        sync_remote: bool = False,
+        page: int = Query(1, ge=1),
+        page_size: int = Query(20, ge=1, le=100),
+    ):
+        _need_account(cookie_id)
+        if sync_remote:
+            from XianyuAutoAsync import XianyuLive
+
+            inst = XianyuLive.get_instance(cookie_id)
+            if not inst:
+                raise ValueError("账号未在线，无法同步线上商品")
+            await inst.get_all_items(page_size=20, max_pages=3)
+        rows = db.get_items_by_cookie(cookie_id)
+        if status != "all":
+            rows = [r for r in rows if (r.get("listing_status") or "on_sale") == status]
+        total = len(rows)
+        rows = rows[(page - 1) * page_size: page * page_size]
+        items = [
+            ItemInfo(
+                item_id=str(r["item_id"]),
+                cookie_id=cookie_id,
+                title=r.get("item_title") or "",
+                description=r.get("item_description") or "",
+                price=str(r.get("item_price") or ""),
+                image=r.get("item_image") or "",
+                category=r.get("item_category") or "",
+                listing_status=r.get("listing_status") or "on_sale",
+                updated_at=str(r.get("updated_at") or ""),
+            )
+            for r in rows
+        ]
+        return ok(ItemListData(total=total, page=page, page_size=page_size, items=items))
+
+    @router.get("/items/{item_id}", tags=[TAG_ITEMS], response_model=Envelope[ItemInfo], summary="查询本地或线上商品详情")
+    @safe
+    async def get_item(
+        item_id: str,
+        cookie_id: str = Query(...),
+        fetch_remote: bool = Query(False, description="为 true 时通过 Mtop 直连拉取线上最新详情"),
+    ):
+        _need_account(cookie_id)
+        remote: Optional[Dict[str, Any]] = None
+        if fetch_remote:
+            remote = await lifecycle.get_remote_item_detail(cookie_id, item_id)
+        r = db.get_item_info(cookie_id, item_id)
+        if not r and not remote:
+            return err("ITEM_NOT_FOUND", "本地未找到该商品（可传 fetch_remote=true 拉取线上详情）", 404)
+        base = r or {}
+        return ok(
+            ItemInfo(
+                item_id=item_id,
+                cookie_id=cookie_id,
+                title=(remote or {}).get("title") or base.get("item_title") or "",
+                description=(remote or {}).get("description") or base.get("item_description") or "",
+                price=str((remote or {}).get("price") or base.get("item_price") or ""),
+                image=(remote or {}).get("image") or base.get("item_image") or "",
+                category=base.get("item_category") or "",
+                listing_status=(remote or {}).get("listing_status") or base.get("listing_status") or "on_sale",
+                browse_count=(remote or {}).get("browse_count"),
+                want_count=(remote or {}).get("want_count"),
+                updated_at=str(base.get("updated_at") or ""),
+            )
+        )
+
+    @router.post(
+        "/media/upload",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[UploadMediaData],
+        summary="上传商品图片或渲染封面卡片",
+    )
+    @safe
+    async def upload_media(req: UploadMediaRequest):
+        _need_account(req.cookie_id)
+        if req.render_card:
+            from app.services.cover_generator import render_card
+
+            rc = req.render_card
+            source = await asyncio.to_thread(render_card, rc.title, rc.subtitle, rc.bullets, rc.theme)
+        elif req.source:
+            source = req.source
+        else:
+            raise ValueError("source 与 render_card 至少提供一个")
+        return ok(UploadMediaData(**await lifecycle.upload_item_image(req.cookie_id, source)))
+
+    @router.post(
+        "/items/prepare",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[PrepareItemData],
+        summary="上架前流水线预览（Dry-Run，不发往闲鱼）",
+    )
+    @safe
+    async def prepare(req: PrepareItemRequest):
+        res = await item_publisher.prepare_item(
+            store,
+            db,
+            {
+                "cookie_id": req.cookie_id,
+                "title": req.title,
+                "description": req.description,
+                "images": req.images,
+                "profile_id": req.profile_id,
+                "pipeline": req.pipeline.model_dump(exclude_unset=True) if req.pipeline else None,
+            },
+        )
+        b64 = base64.b64encode(res.cover_image_bytes).decode() if res.cover_image_bytes else None
+        return ok(
+            PrepareItemData(
+                final_title=res.final_title,
+                final_description=res.final_description,
+                cover_preview_base64=b64,
+                compliance=ComplianceInfo(**res.compliance),
+                warnings=res.warnings,
+            )
+        )
+
+    @router.post(
+        "/items",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[CreateItemData],
+        summary="创建商品（直通 / 流水线包装；可一站式绑定自动发货）",
+    )
+    @safe
+    async def create_item(req: CreateItemOpenRequest):
+        _need_account(req.cookie_id)
+        body = req.model_dump()
+        body["pipeline"] = req.pipeline.model_dump(exclude_unset=True) if req.pipeline else None
+        out = await item_publisher.create_item(lifecycle, store, db, body)
+        msg = "商品发布成功" + ("并已绑定自动发货规则" if out.get("delivery_rule_id") else "")
+        if out.get("listing_status") == "draft":
+            msg = "已存为本地待发草稿"
+        return ok(CreateItemData(**{k: v for k, v in out.items() if k in CreateItemData.model_fields}), msg)
+
+    @router.put("/items/{item_id}", tags=[TAG_ITEMS], response_model=Envelope[ShelfResult], summary="编辑商品")
+    @safe
+    async def edit_item(item_id: str, req: EditItemRequest):
+        _need_account(req.cookie_id)
+        imgs = [await lifecycle.upload_item_image(req.cookie_id, s) for s in req.images] or None
+        r = await lifecycle.edit_item(
+            req.cookie_id, item_id, {"title": req.title, "description": req.description, "price": req.price}, imgs
+        )
+        return ok(ShelfResult(**r))
+
+    @router.post(
+        "/items/{item_id}/downshelf",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[ShelfResult],
+        summary="商品下架（mtop.taobao.idle.item.downshelf v2.0）",
+    )
+    @safe
+    async def downshelf(item_id: str, req: CookieOnly):
+        _need_account(req.cookie_id)
+        return ok(ShelfResult(**await lifecycle.downshelf_item(req.cookie_id, item_id)), "商品已下架")
+
+    @router.post(
+        "/items/{item_id}/reshelf",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[ShelfResult],
+        summary="商品重新上架（editDetail + edit，强制 itemStatus=0）",
+    )
+    @safe
+    async def reshelf(item_id: str, req: ReshelfRequest):
+        _need_account(req.cookie_id)
+        overrides: Dict[str, Any] = {"title": req.title, "description": req.description, "price": req.price}
+        inline_pipe = req.pipeline.model_dump(exclude_unset=True) if req.pipeline else None
+        if req.profile_id is not None or inline_pipe:
+            cfg = item_publisher.resolve_pipeline_config(store, req.profile_id, inline_pipe)
+            if (req.title or req.description) and (cfg.title_mode != "raw" or cfg.description_mode != "raw"):
+                from app.services.pre_publish_pipeline import run_pipeline
+
+                res = await run_pipeline(
+                    cfg,
+                    req.title or "",
+                    req.description or "",
+                    cookie_id=req.cookie_id,
+                    checker=ComplianceChecker.from_settings(db),
+                )
+                overrides["title"] = res.final_title if req.title else None
+                overrides["description"] = res.final_description if req.description else None
+        imgs = [await lifecycle.upload_item_image(req.cookie_id, s) for s in req.images] or None
+        return ok(ShelfResult(**await lifecycle.reshelf_item(req.cookie_id, item_id, overrides, imgs)), "商品已重新上架")
+
+    @router.post(
+        "/items/{item_id}/polish",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[ShelfResult],
+        summary="商品擦亮（重复擦亮视为幂等成功）",
+    )
+    @safe
+    async def polish(item_id: str, req: CookieOnly):
+        _need_account(req.cookie_id)
+        r = await lifecycle.polish_item(req.cookie_id, item_id)
+        return ok(ShelfResult(item_id=item_id, **r))
+
+    @router.post(
+        "/items/batch-shelf",
+        tags=[TAG_ACCOUNTS],
+        response_model=Envelope[TaskData],
+        summary="批量上下架/擦亮（异步串行，8~20s 随机间隔）",
+    )
+    @safe
+    async def batch_shelf(req: BatchShelfRequest):
+        _need_account(req.cookie_id)
+        return ok(TaskData(**batches.create(lifecycle, req)), "任务已创建")
+
+    @router.get(
+        "/tasks/{task_id}",
+        tags=[TAG_ACCOUNTS],
+        response_model=Envelope[TaskData],
+        summary="查询批量任务进度",
+    )
+    async def get_task(task_id: str):
+        t = batches.tasks.get(task_id)
+        if not t:
+            return err("TASK_NOT_FOUND", "任务不存在", 404)
+        return ok(TaskData(**t))
+
+    return router
+
+
+# ----------------------------------------------------------------- admin router (UI)
+class KeyCreateIn(BaseModel):
+    name: str = Field(min_length=1, max_length=60)
+
+
+class CatalogImportItem(BaseModel):
+    raw_title: str
+    price: float = Field(ge=0)
+    delivery_content: str = ""
+    image_url: str = ""
+    description: str = ""
+
+
+class CatalogImportIn(BaseModel):
+    cookie_id: str
+    profile_id: Optional[int] = None
+    items: List[CatalogImportItem] = Field(min_length=1, max_length=500)
+
+
+class CatalogActionIn(BaseModel):
+    profile_id: Optional[int] = None
+    pipeline: Optional[PipelineInlineIn] = None
+
+
+class ComplianceWordlistIn(BaseModel):
+    red: List[str] = Field(default_factory=list)
+    yellow: List[str] = Field(default_factory=list)
+    replacements: Dict[str, str] = Field(default_factory=dict)
+
+
+class SchedulerAccountCfg(BaseModel):
+    enabled: bool = False
+    daily_quota: int = Field(default=3, ge=1, le=20)
+    window_start: str = Field(default="10:00", pattern=r"^\d{2}:\d{2}$")
+    window_end: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
+    min_gap_minutes: int = Field(default=30, ge=1, le=600)
+    profile_id: Optional[int] = None
+    stale_enabled: bool = False
+    stale_days: int = Field(default=14, ge=1, le=365)
+    stale_action: Literal["downshelf", "downshelf_reshelf", "reshelf_retitled"] = "downshelf"
+    stale_dry_run: bool = True
+
+
+def create_open_api_admin_router(
+    db,
+    store: OpenApiStore,
+    lifecycle: XianyuItemLifecycleService,
+    scheduler: ShelfScheduler,
+    get_current_user: Callable,
+) -> APIRouter:
+    """给 Web 管理后台用（管理员 JWT）。"""
+    router = APIRouter(prefix="/api/open-api", tags=["OpenAPI 管理(后台)"])
+
+    def admin(user: Dict[str, Any] = Depends(get_current_user)):
+        if user.get("username") != "admin":
+            raise HTTPException(status_code=403, detail="需要管理员权限")
+        return user
+
+    @router.get("/keys")
+    def keys(_: Dict = Depends(admin)):
+        return {"success": True, "keys": store.list_keys()}
+
+    @router.post("/keys")
+    def create_key(body: KeyCreateIn, _: Dict = Depends(admin)):
+        return {"success": True, **store.create_key(body.name)}
+
+    @router.delete("/keys/{key_id}")
+    def revoke_key(key_id: int, _: Dict = Depends(admin)):
+        if not store.revoke_key(key_id):
+            raise HTTPException(404, "Key 不存在")
+        return {"success": True}
+
+    @router.get("/compliance-wordlist")
+    def get_wordlist(_: Dict = Depends(admin)):
+        return {"success": True, **ComplianceChecker.get_custom_wordlist(db)}
+
+    @router.put("/compliance-wordlist")
+    def save_wordlist(body: ComplianceWordlistIn, _: Dict = Depends(admin)):
+        saved = ComplianceChecker.save_custom_wordlist(db, body.red, body.yellow, body.replacements)
+        return {"success": True, "custom": saved}
+
+    @router.get("/profiles")
+    def profiles(_: Dict = Depends(admin)):
+        return {"success": True, "profiles": store.list_profiles()}
+
+    @router.post("/profiles")
+    def create_profile(body: ProfileIn, _: Dict = Depends(admin)):
+        try:
+            pid = store.create_profile(body.name, body.description, body.config.model_dump())
+        except Exception as exc:
+            raise HTTPException(400, f"创建失败（名称可能重复）: {exc}")
+        return {"success": True, "id": pid}
+
+    @router.put("/profiles/{profile_id}")
+    def update_profile(profile_id: int, body: ProfileIn, _: Dict = Depends(admin)):
+        if not store.update_profile(profile_id, body.name, body.description, body.config.model_dump()):
+            raise HTTPException(404, "预设不存在")
+        return {"success": True}
+
+    @router.delete("/profiles/{profile_id}")
+    def delete_profile(profile_id: int, _: Dict = Depends(admin)):
+        if not store.delete_profile(profile_id):
+            raise HTTPException(404, "预设不存在")
+        return {"success": True}
+
+    @router.get("/catalog")
+    def catalog(cookie_id: Optional[str] = None, status: Optional[str] = None, _: Dict = Depends(admin)):
+        return {"success": True, "items": store.list_catalog(cookie_id, status)}
+
+    @router.post("/catalog/import")
+    def catalog_import(body: CatalogImportIn, _: Dict = Depends(admin)):
+        if not db.get_cookie(body.cookie_id):
+            raise HTTPException(404, "账号不存在")
+        checker = ComplianceChecker.from_settings(db)
+        results = []
+        for it in body.items:
+            rep = checker.check(it.raw_title, it.description, mode="strict")
+            status = "blocked" if rep.risk_level == "RED" else "ready"
+            eid = store.add_catalog_entry(
+                body.cookie_id,
+                it.raw_title,
+                it.price,
+                it.delivery_content,
+                it.image_url,
+                it.description,
+                body.profile_id,
+                rep.risk_level,
+                status,
+            )
+            results.append({"id": eid, "raw_title": it.raw_title, "status": status, "compliance": rep.to_dict()})
+        return {"success": True, "results": results}
+
+    @router.delete("/catalog/{entry_id}")
+    def catalog_delete(entry_id: int, _: Dict = Depends(admin)):
+        if not store.delete_catalog_entry(entry_id):
+            raise HTTPException(404, "条目不存在")
+        return {"success": True}
+
+    @router.post("/catalog/{entry_id}/preview")
+    async def catalog_preview(
+        entry_id: int,
+        body: Optional[CatalogActionIn] = Body(default=None),
+        _: Dict = Depends(admin),
+    ):
+        e = store.get_catalog_entry(entry_id)
+        if not e:
+            raise HTTPException(404, "条目不存在")
+        prof_id = body.profile_id if (body and body.profile_id is not None) else e["profile_id"]
+        inline_pipe = body.pipeline.model_dump(exclude_unset=True) if (body and body.pipeline) else None
+        try:
+            res = await item_publisher.prepare_item(
+                store,
+                db,
+                {
+                    "cookie_id": e["cookie_id"],
+                    "title": e["raw_title"],
+                    "description": e["description"],
+                    "images": [e["image_url"]] if e["image_url"] else [],
+                    "profile_id": prof_id,
+                    "pipeline": inline_pipe,
+                },
+            )
+        except ComplianceRejectedError as exc:
+            return {"success": False, "code": "COMPLIANCE_REJECTED", "message": str(exc), "hits": exc.report.hits}
+        except Exception as exc:
+            return {"success": False, "code": "PIPELINE_ERROR", "message": str(exc)}
+        return {
+            "success": True,
+            "final_title": res.final_title,
+            "final_description": res.final_description,
+            "cover_preview_base64": base64.b64encode(res.cover_image_bytes).decode() if res.cover_image_bytes else None,
+            "compliance": res.compliance,
+            "warnings": res.warnings,
+        }
+
+    @router.post("/catalog/{entry_id}/publish")
+    async def catalog_publish(
+        entry_id: int,
+        body: Optional[CatalogActionIn] = Body(default=None),
+        _: Dict = Depends(admin),
+    ):
+        e = store.get_catalog_entry(entry_id)
+        if not e:
+            raise HTTPException(404, "条目不存在")
+        if e["status"] not in ("ready", "failed"):
+            raise HTTPException(409, f"当前状态 {e['status']} 不可发布")
+        prof_id = body.profile_id if (body and body.profile_id is not None) else e["profile_id"]
+        inline_pipe = body.pipeline.model_dump(exclude_unset=True) if (body and body.pipeline) else None
+        req = {
+            "cookie_id": e["cookie_id"],
+            "publish_immediately": True,
+            "title": e["raw_title"],
+            "description": e["description"],
+            "price": e["price"],
+            "images": [e["image_url"]] if e["image_url"] else [],
+            "profile_id": prof_id,
+            "pipeline": inline_pipe,
+            "delivery_bind": {"enabled": bool(e["delivery_content"]), "content": e["delivery_content"]},
+        }
+        try:
+            out = await item_publisher.create_item(lifecycle, store, db, req)
+        except (LifecycleError, ComplianceRejectedError, ValueError) as exc:
+            store.update_catalog_status(entry_id, "failed", error=str(exc))
+            r = _error_response(exc)
+            return JSONResponse(status_code=r.status_code, content=json.loads(r.body))
+        store.update_catalog_status(entry_id, "published", out["item_id"])
+        return {
+            "success": True,
+            "item_id": out["item_id"],
+            "delivery_rule_id": out.get("delivery_rule_id"),
+            "warnings": out.get("warnings", []),
+        }
+
+    @router.get("/scheduler")
+    def scheduler_get(_: Dict = Depends(admin)):
+        cfg = scheduler.get_config()
+        return {
+            "success": True,
+            "accounts": {cid: scheduler.account_cfg(cid) for cid in db.get_all_cookies()},
+            "configured": list(cfg["accounts"].keys()),
+            "last_run": scheduler.last_run,
+        }
+
+    @router.put("/scheduler/{cookie_id}")
+    def scheduler_put(cookie_id: str, body: SchedulerAccountCfg, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        cfg = scheduler.get_config()
+        cfg["accounts"][cookie_id] = body.model_dump()
+        scheduler.save_config(cfg)
+        return {"success": True}
+
+    @router.post("/scheduler/tick")
+    async def scheduler_tick(_: Dict = Depends(admin)):
+        return {"success": True, "report": await scheduler.tick()}
+
+    return router

@@ -835,6 +835,15 @@ export const previewProductDeleteRule = async (ruleId: number): Promise<ProductD
   return response.data;
 };
 
+export const executeProductDeleteRule = async (ruleId: number): Promise<ProductDeletePreview> => {
+  const response = await post<{ success: boolean; data: ProductDeletePreview }>(
+    `/product-automation/delete-rules/${ruleId}/execute`,
+    {},
+    { timeout: 300000 },
+  );
+  return response.data;
+};
+
 export const getProductAutomationRuns = async (limit: number = 50): Promise<AutomationTaskRun[]> => {
   const response = await get<{ success: boolean; data: AutomationTaskRun[] }>(
     '/product-automation/runs',
@@ -1505,3 +1514,153 @@ export const createQuoteBook = async (file: File): Promise<{
 
 export const deleteQuoteBook = async (bookId: number): Promise<{ success: boolean }> =>
   del(`/api/logistics/quote-books/${bookId}`);
+
+// ==================== OpenAPI / 货盘 / 流水线（/api/v1/open 与 /api/open-api） ====================
+export interface OpenApiEnvelope<T = any> {
+  success: boolean;
+  code: string;
+  message: string;
+  data?: T;
+}
+
+// 上下架接口失败时后端返回非 2xx 且带统一 envelope，这里抹平成一个对象，调用方只看 success/message
+const openCall = async <T = any>(fn: () => Promise<any>): Promise<OpenApiEnvelope<T>> => {
+  try {
+    return await fn();
+  } catch (error: any) {
+    const body = error?.response?.data;
+    if (body && typeof body === 'object' && 'success' in body) return body as OpenApiEnvelope<T>;
+    return { success: false, code: 'NETWORK_ERROR', message: body?.detail || error?.message || '请求失败' };
+  }
+};
+
+export const downshelfItem = (cookieId: string, itemId: string) =>
+  openCall(() => post(`/api/v1/open/items/${encodeURIComponent(itemId)}/downshelf`, { cookie_id: cookieId }, { timeout: 60000 }));
+
+export const reshelfItem = (cookieId: string, itemId: string) =>
+  openCall(() => post(`/api/v1/open/items/${encodeURIComponent(itemId)}/reshelf`, { cookie_id: cookieId }, { timeout: 60000 }));
+
+export interface BatchShelfTask {
+  task_id: string;
+  status: 'queued' | 'running' | 'completed' | 'aborted_by_risk';
+  action: string;
+  total: number;
+  done: number;
+  details: Array<Record<string, any>>;
+}
+
+export const batchShelf = (cookieId: string, action: 'downshelf' | 'reshelf' | 'polish', itemIds: string[]) =>
+  openCall<BatchShelfTask>(() => post('/api/v1/open/items/batch-shelf', { cookie_id: cookieId, action, item_ids: itemIds }));
+
+export const getBatchTask = (taskId: string) =>
+  openCall<BatchShelfTask>(() => get(`/api/v1/open/tasks/${taskId}`));
+
+export interface PipelineConfig {
+  compliance_mode: 'strict' | 'warn' | 'off';
+  title_mode: 'raw' | 'template' | 'ai';
+  description_mode: 'raw' | 'template' | 'ai';
+  cover_mode: 'provided' | 'template_card' | 'ai_card';
+  card_theme?: 'warm_paper' | 'clean_white' | 'dark_tech' | 'sage_note';
+  [key: string]: any;
+}
+
+export interface PublishProfile {
+  id: number;
+  name: string;
+  description: string;
+  config: PipelineConfig;
+}
+
+export interface OpenApiKey {
+  id: number;
+  name: string;
+  key_prefix: string;
+  created_at: string;
+  last_used_at: string | null;
+  revoked: boolean;
+}
+
+export interface CatalogEntry {
+  id: number;
+  cookie_id: string;
+  raw_title: string;
+  description: string;
+  price: number;
+  delivery_content: string;
+  image_url: string;
+  profile_id: number | null;
+  compliance_level: 'GREEN' | 'YELLOW' | 'RED';
+  status: 'ready' | 'published' | 'failed' | 'blocked';
+  item_id: string | null;
+  error: string;
+  created_at: string;
+  published_at: string | null;
+}
+
+export interface SchedulerAccountConfig {
+  enabled: boolean;
+  daily_quota: number;
+  window_start: string;
+  window_end: string;
+  min_gap_minutes: number;
+  profile_id: number | null;
+  stale_enabled: boolean;
+  stale_days: number;
+  stale_action: 'downshelf' | 'downshelf_reshelf' | 'reshelf_retitled';
+  stale_dry_run: boolean;
+}
+
+export interface ComplianceWordlistPayload {
+  red: string[];
+  yellow: string[];
+  replacements: Record<string, string>;
+}
+
+export const getOpenApiKeys = (): Promise<{ success: boolean; keys: OpenApiKey[] }> => get('/api/open-api/keys');
+export const createOpenApiKey = (name: string): Promise<{ success: boolean; id: number; key_prefix: string; api_key: string }> =>
+  post('/api/open-api/keys', { name });
+export const revokeOpenApiKey = (id: number): Promise<{ success: boolean }> => del(`/api/open-api/keys/${id}`);
+
+export const getComplianceWordlist = (): Promise<{
+  success: boolean;
+  custom: ComplianceWordlistPayload;
+  builtin_counts: { red: number; yellow: number; replacements: number };
+}> => get('/api/open-api/compliance-wordlist');
+export const saveComplianceWordlist = (data: ComplianceWordlistPayload) =>
+  put('/api/open-api/compliance-wordlist', data);
+
+export const getPublishProfiles = (): Promise<{ success: boolean; profiles: PublishProfile[] }> => get('/api/open-api/profiles');
+export const createPublishProfile = (data: { name: string; description?: string; config: PipelineConfig }): Promise<{ success: boolean; id: number }> =>
+  post('/api/open-api/profiles', data);
+export const deletePublishProfile = (id: number) => del(`/api/open-api/profiles/${id}`);
+
+export const getCatalog = (cookieId?: string, status?: string): Promise<{ success: boolean; items: CatalogEntry[] }> =>
+  get('/api/open-api/catalog', { cookie_id: cookieId || undefined, status: status || undefined });
+export const importCatalog = (data: {
+  cookie_id: string;
+  profile_id?: number | null;
+  items: Array<{ raw_title: string; price: number; delivery_content?: string; image_url?: string; description?: string }>;
+}): Promise<{ success: boolean; results: Array<{ id: number; raw_title: string; status: string; compliance: { risk_level: string; hits: Array<{ word: string; level: string }> } }> }> =>
+  post('/api/open-api/catalog/import', data);
+export const deleteCatalogEntry = (id: number) => del(`/api/open-api/catalog/${id}`);
+export const previewCatalogEntry = (
+  id: number,
+  body?: { profile_id?: number | null; pipeline?: PipelineConfig },
+): Promise<any> =>
+  openCall(() => post(`/api/open-api/catalog/${id}/preview`, body || {}, { timeout: 120000 }));
+export const publishCatalogEntry = (
+  id: number,
+  body?: { profile_id?: number | null; pipeline?: PipelineConfig },
+): Promise<any> =>
+  openCall(() => post(`/api/open-api/catalog/${id}/publish`, body || {}, { timeout: 180000 }));
+
+export const getShelfScheduler = (): Promise<{
+  success: boolean;
+  accounts: Record<string, SchedulerAccountConfig>;
+  configured: string[];
+  last_run: Record<string, any>;
+}> => get('/api/open-api/scheduler');
+export const saveShelfScheduler = (cookieId: string, config: SchedulerAccountConfig) =>
+  put(`/api/open-api/scheduler/${encodeURIComponent(cookieId)}`, config);
+export const runShelfSchedulerTick = (): Promise<{ success: boolean; report: Record<string, any> }> =>
+  post('/api/open-api/scheduler/tick', undefined, { timeout: 300000 });

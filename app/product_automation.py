@@ -501,8 +501,8 @@ class ProductAutomationService:
         if not name:
             raise ValueError("计划名称不能为空")
         mode = str(data.get("execution_mode") or "dry_run")
-        if mode != "dry_run":
-            raise ValueError("当前版本仅支持 dry_run 预演")
+        if mode not in ("dry_run", "downshelf", "downshelf_reshelf"):
+            raise ValueError("不支持的执行模式（可选: dry_run / downshelf / downshelf_reshelf）")
         values = (
             cookie_id,
             name,
@@ -511,7 +511,7 @@ class ProductAutomationService:
             1 if data.get("skip_reply_activity", True) else 0,
             1 if data.get("skip_order_activity", True) else 0,
             1 if data.get("enabled", False) else 0,
-            "dry_run",
+            mode,
         )
         with self.db.lock:
             cursor = self.db.conn.cursor()
@@ -529,7 +529,7 @@ class ProductAutomationService:
                         skip_reply_activity = excluded.skip_reply_activity,
                         skip_order_activity = excluded.skip_order_activity,
                         enabled = excluded.enabled,
-                        execution_mode = 'dry_run',
+                        execution_mode = excluded.execution_mode,
                         updated_at = CURRENT_TIMESTAMP
                     """,
                     (user_id, *values),
@@ -545,7 +545,7 @@ class ProductAutomationService:
                     UPDATE product_delete_rules SET
                         cookie_id = ?, name = ?, min_publish_days = ?, daily_limit = ?,
                         skip_reply_activity = ?, skip_order_activity = ?, enabled = ?,
-                        execution_mode = 'dry_run', updated_at = CURRENT_TIMESTAMP
+                        execution_mode = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ? AND user_id = ?
                     """,
                     (*values, rule_id, user_id),
@@ -578,7 +578,7 @@ class ProductAutomationService:
                 SELECT item_id, item_title, created_at,
                        CAST(julianday('now') - julianday(created_at) AS INTEGER) AS age_days
                 FROM item_info
-                WHERE cookie_id = ?
+                WHERE cookie_id = ? AND COALESCE(listing_status, 'on_sale') = 'on_sale'
                 ORDER BY created_at ASC, id ASC
                 """,
                 (rule["cookie_id"],),
@@ -637,6 +637,81 @@ class ProductAutomationService:
             "mode": "dry_run",
             "summary": summary,
             "candidates": candidates,
+            "skipped": skipped,
+        }
+
+    async def execute_delete_rule(self, user_id: int, rule_id: int, lifecycle) -> Dict[str, Any]:
+        """执行低曝光商品自动下架/重发计划（若规则为 dry_run 则仅执行安全预演）。"""
+        import asyncio
+        import random
+        from app.services.item_lifecycle import LifecycleError, RiskBlockedError
+
+        rules = [rule for rule in self.list_delete_rules(user_id) if rule["id"] == rule_id]
+        if not rules:
+            raise LookupError("计划不存在")
+        rule = rules[0]
+        mode = str(rule.get("execution_mode") or "dry_run")
+        if mode == "dry_run":
+            return self.preview_delete_rule(user_id, rule_id)
+
+        preview = self.preview_delete_rule(user_id, rule_id)
+        candidates = preview["candidates"]
+        skipped = preview["skipped"]
+        cookie_id = rule["cookie_id"]
+        changed = failed = 0
+        details: List[Dict[str, Any]] = []
+        aborted = False
+
+        for idx, item in enumerate(candidates):
+            item_id = str(item["item_id"])
+            try:
+                await lifecycle.downshelf_item(cookie_id, item_id)
+                if mode == "downshelf_reshelf":
+                    await asyncio.sleep(random.uniform(8, 20))
+                    await lifecycle.reshelf_item(cookie_id, item_id)
+                changed += 1
+                details.append({
+                    **item,
+                    "status": "reshelfed" if mode == "downshelf_reshelf" else "downshelfed",
+                    "reason": "已下架并重新上架" if mode == "downshelf_reshelf" else "已自动下架",
+                })
+            except RiskBlockedError as exc:
+                failed += 1
+                aborted = True
+                details.append({**item, "status": "aborted_by_risk", "reason": str(exc)})
+                break
+            except LifecycleError as exc:
+                failed += 1
+                details.append({**item, "status": "failed", "reason": str(exc)})
+            if idx < len(candidates) - 1:
+                await asyncio.sleep(random.uniform(8, 20))
+
+        action_label = "下架重发" if mode == "downshelf_reshelf" else "自动下架"
+        summary = (
+            f"模式={action_label}：候选 {len(candidates)} 件，成功 {changed} 件，失败 {failed} 件"
+            + ("（触发风控熔断已中止）" if aborted else "")
+        )
+        run_id = self._record_run(
+            user_id, cookie_id, "stale_shelf_plan", rule_id, mode,
+            len(candidates) + len(skipped), len(candidates), changed, failed, summary, details + skipped,
+        )
+        with self.db.lock:
+            cursor = self.db.conn.cursor()
+            cursor.execute(
+                """
+                UPDATE product_delete_rules SET
+                    last_run_at = CURRENT_TIMESTAMP, last_run_status = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND user_id = ?
+                """,
+                ("aborted_by_risk" if aborted else mode, rule_id, user_id),
+            )
+            self.db.conn.commit()
+        return {
+            "run_id": run_id,
+            "mode": mode,
+            "summary": summary,
+            "candidates": details or candidates,
             "skipped": skipped,
         }
 

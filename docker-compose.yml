@@ -41,7 +41,7 @@ services:
       DEFAULT_AI_MODEL: "${DEFAULT_AI_MODEL:-qwen-plus}"
       DEFAULT_AI_BASE_URL: "${DEFAULT_AI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
       AI_REQUEST_TIMEOUT: "${AI_REQUEST_TIMEOUT:-30}"
-      AI_MAX_TOKENS: "${AI_MAX_TOKENS:-100}"
+      AI_MAX_TOKENS: "${AI_MAX_TOKENS:-800}"
       WEBSOCKET_URL: "${WEBSOCKET_URL:-wss://wss-goofish.dingtalk.com/}"
       HEARTBEAT_INTERVAL: "${HEARTBEAT_INTERVAL:-15}"
       HEARTBEAT_TIMEOUT: "${HEARTBEAT_TIMEOUT:-5}"

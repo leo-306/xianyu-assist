@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
+  ArrowDownToLine,
+  ArrowUpFromLine,
   Box,
   Edit,
   Loader2,
@@ -24,8 +26,12 @@ import {
   ShippingRule,
 } from '../types';
 import {
+  batchShelf,
   createManualItem,
   deleteItem,
+  downshelfItem,
+  getBatchTask,
+  reshelfItem,
   deleteShippingRule,
   getAccountDetails,
   getCards,
@@ -391,6 +397,78 @@ const ItemList: React.FC = () => {
     }
   };
 
+  // ---- 真实上下架（走 /api/v1/open，服务端已接入风控熔断与限流） ----
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+  const [batchRunning, setBatchRunning] = useState(false);
+
+  const toggleSelected = (key: string) =>
+    setSelectedKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key); else next.add(key);
+      return next;
+    });
+
+  const handleShelf = async (item: Item, action: 'down' | 'up') => {
+    const key = itemKey(item);
+    const label = action === 'down' ? '下架' : '重新上架';
+    if (!await confirmAction(`确定${label}「${item.item_title || item.item_id}」吗？`, { title: `${label}商品`, confirmLabel: label })) return;
+    setSavingKey(key);
+    setNotice(null);
+    const result = action === 'down'
+      ? await downshelfItem(item.cookie_id, item.item_id)
+      : await reshelfItem(item.cookie_id, item.item_id);
+    if (result.success) {
+      setItems(await getItems());
+      setNotice({ type: 'success', message: `${label}成功` });
+    } else {
+      setNotice({ type: 'error', message: `${label}失败：${result.message}` });
+    }
+    setSavingKey('');
+  };
+
+  // 批量操作：服务端以 8~20 秒随机间隔串行执行，这里轮询任务进度
+  const handleBatchShelf = async (action: 'downshelf' | 'reshelf') => {
+    const label = action === 'downshelf' ? '下架' : '重新上架';
+    const chosen = items.filter(item => selectedKeys.has(itemKey(item)));
+    if (chosen.length === 0) return;
+    if (!await confirmAction(`将串行${label} ${chosen.length} 件商品（每件间隔约 8~20 秒），确定继续吗？`, { title: `批量${label}`, confirmLabel: label })) return;
+    setBatchRunning(true);
+    setNotice(null);
+    try {
+      const byAccount = new Map<string, string[]>();
+      chosen.forEach(item => byAccount.set(item.cookie_id, [...(byAccount.get(item.cookie_id) || []), item.item_id]));
+      let okCount = 0;
+      let failCount = 0;
+      for (const [cookieId, ids] of byAccount) {
+        const created = await batchShelf(cookieId, action, ids);
+        if (!created.success || !created.data) {
+          setNotice({ type: 'error', message: `批量${label}创建失败：${created.message}` });
+          return;
+        }
+        let task = created.data;
+        while (task.status === 'queued' || task.status === 'running') {
+          setNotice({ type: 'success', message: `批量${label}进行中：${task.done}/${task.total}` });
+          await new Promise(resolve => setTimeout(resolve, 4000));
+          const polled = await getBatchTask(task.task_id);
+          if (!polled.success || !polled.data) break;
+          task = polled.data;
+        }
+        okCount += task.details.filter(d => d.success).length;
+        failCount += task.details.filter(d => !d.success).length;
+        if (task.status === 'aborted_by_risk') {
+          setNotice({ type: 'error', message: `命中风控，已熔断中止批量${label}（成功 ${okCount}，失败 ${failCount}），请稍后再试` });
+          setItems(await getItems());
+          return;
+        }
+      }
+      setItems(await getItems());
+      setSelectedKeys(new Set());
+      setNotice({ type: failCount ? 'error' : 'success', message: `批量${label}完成：成功 ${okCount}，失败 ${failCount}` });
+    } finally {
+      setBatchRunning(false);
+    }
+  };
+
   const openManualModal = () => {
     setManualForm({ ...emptyManualItem, cookieId: selectedAccount || accounts[0]?.id || '' });
     setShowManualModal(true);
@@ -743,6 +821,29 @@ const ItemList: React.FC = () => {
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              {selectedKeys.size > 0 && (
+                <>
+                  <span className="text-xs text-gray-500">已选 {selectedKeys.size} 件</span>
+                  <button
+                    type="button"
+                    onClick={() => handleBatchShelf('downshelf')}
+                    disabled={batchRunning}
+                    className="ios-btn-secondary flex items-center justify-center gap-2 rounded-md px-3 py-2 text-sm"
+                  >
+                    {batchRunning ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowDownToLine className="h-4 w-4" />}
+                    批量下架
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleBatchShelf('reshelf')}
+                    disabled={batchRunning}
+                    className="ios-btn-secondary flex items-center justify-center gap-2 rounded-md px-3 py-2 text-sm"
+                  >
+                    <ArrowUpFromLine className="h-4 w-4" />
+                    批量上架
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 onClick={openManualModal}
@@ -779,8 +880,8 @@ const ItemList: React.FC = () => {
               {/* 各列用固定宽度而非 minmax 压缩：列宽足够时内容不再挤在一起，
                   窗口放不下就由外层容器左右滚动。表头与行共用同一套列宽定义。 */}
               <div className="overflow-x-auto">
-                <div className="min-w-full xl:min-w-[1200px]">
-                  <div className="hidden grid-cols-[340px_140px_260px_210px_110px] border-b-2 border-gray-300 bg-gray-100 text-xs font-bold text-gray-600 xl:grid [&>span]:border-r [&>span]:border-gray-300 [&>span]:px-4 [&>span]:py-3 [&>span:nth-child(2)]:px-2 [&>span:last-child]:border-r-0">
+                <div className="min-w-full xl:min-w-[1260px]">
+                  <div className="hidden grid-cols-[340px_140px_260px_210px_170px] border-b-2 border-gray-300 bg-gray-100 text-xs font-bold text-gray-600 xl:grid [&>span]:border-r [&>span]:border-gray-300 [&>span]:px-4 [&>span]:py-3 [&>span:nth-child(2)]:px-2 [&>span:last-child]:border-r-0">
                     <span>商品信息</span>
                     <span>所属账号</span>
                     <span>专属自动发货</span>
@@ -822,7 +923,7 @@ const ItemList: React.FC = () => {
                   return (
                     <article
                       key={key}
-                      className="grid gap-4 px-4 py-4 transition-colors hover:bg-[#fffdf0] xl:grid-cols-[340px_140px_260px_210px_110px] xl:items-stretch xl:gap-0 xl:px-0 xl:[&>*]:flex xl:[&>*]:min-w-0 xl:[&>*]:flex-col xl:[&>*]:justify-center xl:[&>*]:border-r xl:[&>*]:border-gray-200 xl:[&>*]:px-4 xl:[&>*:first-child]:!flex-row xl:[&>*:first-child]:items-center xl:[&>*:last-child]:border-r-0"
+                      className="grid gap-4 px-4 py-4 transition-colors hover:bg-[#fffdf0] xl:grid-cols-[340px_140px_260px_210px_170px] xl:items-stretch xl:gap-0 xl:px-0 xl:[&>*]:flex xl:[&>*]:min-w-0 xl:[&>*]:flex-col xl:[&>*]:justify-center xl:[&>*]:border-r xl:[&>*]:border-gray-200 xl:[&>*]:px-4 xl:[&>*:first-child]:!flex-row xl:[&>*:first-child]:items-center xl:[&>*:last-child]:border-r-0"
                     >
                       <div className="flex min-w-0 gap-3">
                         <div className="h-20 w-20 flex-none overflow-hidden rounded-md border border-gray-200 bg-gray-100">
@@ -959,6 +1060,36 @@ const ItemList: React.FC = () => {
 
                       <div className="flex items-center justify-end gap-1 border-t border-gray-100 pt-3 xl:!flex-row xl:items-center xl:justify-end xl:border-0 xl:pt-0">
                         <div className="flex items-center gap-1">
+                          <input
+                            type="checkbox"
+                            className="h-4 w-4 cursor-pointer accent-brand-500"
+                            checked={selectedKeys.has(key)}
+                            onChange={() => toggleSelected(key)}
+                            aria-label="选择商品"
+                          />
+                          {isOffShelf(item) ? (
+                            <button
+                              type="button"
+                              onClick={() => handleShelf(item, 'up')}
+                              disabled={busy || batchRunning}
+                              className="rounded-md p-2 text-emerald-600 hover:bg-emerald-50"
+                              title="重新上架"
+                              aria-label="重新上架"
+                            >
+                              <ArrowUpFromLine className="h-4 w-4" />
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => handleShelf(item, 'down')}
+                              disabled={busy || batchRunning}
+                              className="rounded-md p-2 text-amber-600 hover:bg-amber-50"
+                              title="下架商品"
+                              aria-label="下架商品"
+                            >
+                              <ArrowDownToLine className="h-4 w-4" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => openDetail(item)}

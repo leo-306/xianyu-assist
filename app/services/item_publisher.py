@@ -1,0 +1,157 @@
+"""创建商品的编排：流水线 → 图片上传 → 发布 → 自动发货绑定。供 OpenAPI 与调度器共用。"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any, Dict, List, Optional
+
+from loguru import logger
+
+from app.services.compliance_checker import ComplianceChecker
+from app.services.item_lifecycle import ValidationFailure, XianyuItemLifecycleService
+from app.services.open_api_store import OpenApiStore
+from app.services.pre_publish_pipeline import PipelineResult, PrePublishPipelineConfig, run_pipeline
+
+CAPTURED_PAYLOAD = os.path.join("data", "captured_publish_payload.json")
+
+
+def resolve_pipeline_config(
+    store: OpenApiStore, profile_id: Optional[int], inline: Optional[Any]
+) -> PrePublishPipelineConfig:
+    """profile 作为底，内联 pipeline 字段覆盖；都缺省则全部 raw/provided。"""
+    merged: Dict[str, Any] = {}
+    if profile_id is not None:
+        prof = store.get_profile(profile_id)
+        if not prof:
+            raise ValidationFailure(f"流水线预设 {profile_id} 不存在")
+        merged.update(prof["config"])
+    if inline:
+        raw_inline = inline.model_dump(exclude_unset=True) if hasattr(inline, "model_dump") else dict(inline)
+        merged.update({k: v for k, v in raw_inline.items() if v is not None})
+    return PrePublishPipelineConfig(**merged)
+
+
+def default_location(db) -> Dict[str, Any]:
+    raw = db.get_system_setting("open_api_default_location")
+    if raw:
+        try:
+            return json.loads(raw)
+        except Exception:
+            pass
+    try:
+        with open(CAPTURED_PAYLOAD, encoding="utf-8") as f:
+            a = json.load(f).get("itemAddrDTO") or {}
+        return {"area": a.get("area"), "city": a.get("city"), "division_id": a.get("divisionId"),
+                "gps": a.get("gps"), "poi_id": a.get("poiId"), "poi_name": a.get("poiName"),
+                "prov": a.get("prov")}
+    except Exception:
+        raise ValidationFailure("未提供 location，且无默认发货地（可在 system_settings.open_api_default_location 配置）")
+
+
+async def prepare_item(
+    svc_store: OpenApiStore, db, req: Dict[str, Any]
+) -> PipelineResult:
+    cfg = resolve_pipeline_config(svc_store, req.get("profile_id"), req.get("pipeline"))
+    return await run_pipeline(
+        cfg, req.get("title") or "", req.get("description") or "",
+        has_images=bool(req.get("images")), cookie_id=req.get("cookie_id", ""),
+        checker=ComplianceChecker.from_settings(db),
+    )
+
+
+def bind_delivery(db, cookie_id: str, item_id: str, title: str, content: str,
+                  card_type: str = "text") -> Dict[str, Any]:
+    owner = db.get_cookie_owner_user(cookie_id)
+    base_name = f"OpenAPI-{item_id}"
+    card_id = None
+    try:
+        card_id = db.create_card(
+            name=base_name, card_type=card_type, text_content=content,
+            description=f"OpenAPI 自动创建 ({title[:30]})", user_id=owner)
+    except ValueError:
+        # 同名卡券已存在时直接复用并更新内容，避免重复发品或重绑报错
+        existing_cards = db.get_all_cards(owner) or []
+        matched = next((c for c in existing_cards if c.get("name") == base_name), None)
+        if matched:
+            card_id = matched["id"]
+            with db.lock:
+                cur = db.conn.cursor()
+                cur.execute("UPDATE cards SET text_content=?, enabled=1 WHERE id=?", (content, card_id))
+                db.conn.commit()
+        else:
+            import uuid
+            card_id = db.create_card(
+                name=f"{base_name}-{uuid.uuid4().hex[:6]}", card_type=card_type, text_content=content,
+                description=f"OpenAPI 自动创建 ({title[:30]})", user_id=owner)
+    if not card_id:
+        raise RuntimeError("创建发货卡券失败")
+    rule_id = db.create_delivery_rule(
+        keyword=title, card_id=card_id, delivery_count=1, enabled=True,
+        description=f"OpenAPI 绑定商品 {item_id}", user_id=owner, cookie_id=cookie_id, item_id=item_id)
+    if owner is not None:
+        try:
+            db.save_item_delivery_config(
+                user_id=owner,
+                cookie_id=cookie_id,
+                item_id=str(item_id),
+                enabled=True,
+                is_multi_spec=False,
+                variants=[{
+                    "display_name": "默认规格",
+                    "card_id": card_id,
+                    "delivery_count": 1,
+                    "enabled": True,
+                    "binding_enabled": True,
+                }],
+            )
+        except Exception as exc:
+            logger.debug(f"同步新版 item_delivery_configs 跳过（保留 delivery_rules 生效）: {exc}")
+    return {"card_id": card_id, "delivery_rule_id": rule_id}
+
+
+async def create_item(
+    lifecycle: XianyuItemLifecycleService, store: OpenApiStore, db, req: Dict[str, Any]
+) -> Dict[str, Any]:
+    cookie_id = req["cookie_id"]
+    res = await prepare_item(store, db, req)
+
+    if not req.get("publish_immediately", True):
+        entry_id = store.add_catalog_entry(
+            cookie_id, req.get("title") or res.final_title, float(req.get("price") or 0),
+            (req.get("delivery_bind") or {}).get("content", "") if req.get("delivery_bind") else "",
+            (req.get("images") or [""])[0], req.get("description") or "", req.get("profile_id"),
+            res.compliance["risk_level"], "ready")
+        return {"item_id": None, "listing_status": "draft", "catalog_id": entry_id,
+                "final_title": res.final_title, "final_description": res.final_description,
+                "uploaded_images": [], "compliance": res.compliance, "warnings": res.warnings}
+
+    images_src: List[Any] = list(req.get("images") or [])
+    uploaded: List[Dict[str, Any]] = []
+    if res.cover_image_bytes:
+        uploaded.append(await lifecycle.upload_item_image(cookie_id, res.cover_image_bytes))
+    for src in images_src:
+        uploaded.append(await lifecycle.upload_item_image(cookie_id, src))
+    if not uploaded:
+        raise ValidationFailure("未提供图片：请传 images，或将 cover_mode 设为 template_card/ai_card")
+
+    loc = req.get("location") or default_location(db)
+    published = await lifecycle.publish_item(cookie_id, {
+        "title": res.final_title, "description": res.final_description, "price": req["price"],
+        "orig_price": req.get("orig_price") or 0, "quantity": req.get("quantity", 1),
+        "free_shipping": req.get("free_shipping", True), "category": req.get("category"),
+        "location": loc, "images": uploaded})
+
+    out: Dict[str, Any] = {
+        **published, "final_title": res.final_title, "final_description": res.final_description,
+        "uploaded_images": [u["url"] for u in uploaded], "compliance": res.compliance,
+        "warnings": list(res.warnings), "delivery_rule_id": None, "card_id": None}
+    bind = req.get("delivery_bind")
+    if bind and bind.get("enabled") and bind.get("content"):
+        try:
+            out.update(bind_delivery(db, cookie_id, published["item_id"], res.final_title,
+                                     bind["content"], bind.get("card_type", "text")))
+        except Exception as exc:  # 商品已发布，绑定失败仅告警，避免调用方重复发品
+            logger.error(f"商品 {published['item_id']} 已发布但绑定发货失败: {exc}")
+            out["warnings"].append(f"商品已发布，但绑定自动发货失败: {exc}")
+    return out

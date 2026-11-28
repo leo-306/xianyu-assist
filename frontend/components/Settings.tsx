@@ -16,6 +16,7 @@ import {
   Zap,
 } from 'lucide-react';
 
+import OpenApiKeysPanel from './OpenApiKeysPanel';
 import { validatePassword } from '../lib/authValidation';
 
 import {
@@ -38,7 +39,7 @@ import {
   SectionHeader,
 } from './ui';
 
-type SettingsSection = 'general' | 'ai' | 'email' | 'phrases' | 'notice';
+type SettingsSection = 'general' | 'ai' | 'email' | 'phrases' | 'notice' | 'openapi';
 
 /**
  * 把后端的开关值转成布尔。
@@ -265,6 +266,7 @@ const Settings: React.FC = () => {
           { id: 'ai', label: '默认 AI 配置', icon: Sparkles },
           { id: 'email', label: '邮件服务', icon: Mail },
           { id: 'phrases', label: '快捷短语', icon: Zap },
+          { id: 'openapi', label: 'OpenAPI 密钥', icon: KeyRound },
           { id: 'notice', label: '公告与更新', icon: Megaphone },
         ]}
       />
@@ -716,6 +718,8 @@ const Settings: React.FC = () => {
           </div>
         </section>
       )}
+
+      {activeSection === 'openapi' && <OpenApiKeysPanel />}
 
       {activeSection === 'email' && (
         <section className="section-panel">
