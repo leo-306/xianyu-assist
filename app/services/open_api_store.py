@@ -61,6 +61,7 @@ class OpenApiStore:
                     prepared_title TEXT DEFAULT '',
                     prepared_description TEXT DEFAULT '',
                     prepared_cover_path TEXT DEFAULT '',
+                    cover_source TEXT DEFAULT '',
                     prepared_at TIMESTAMP,
                     compliance_level TEXT DEFAULT 'GREEN',
                     status TEXT DEFAULT 'ready',
@@ -76,6 +77,7 @@ class OpenApiStore:
                 ("prepared_title", "TEXT DEFAULT ''"),
                 ("prepared_description", "TEXT DEFAULT ''"),
                 ("prepared_cover_path", "TEXT DEFAULT ''"),
+                ("cover_source", "TEXT DEFAULT ''"),
                 ("prepared_at", "TIMESTAMP"),
             ]
             for col_name, col_def in migrations:
@@ -94,6 +96,9 @@ class OpenApiStore:
             ("预设C-模板免Token", "固定模板补全声明+文字封面",
              {"compliance_mode": "strict", "title_mode": "template", "description_mode": "template",
               "cover_mode": "template_card"}),
+            ("预设D-Gemini海报全自动", "AI改写标题/正文 + Gemini Plus 1:1海报直出（含省额度缓冲池）",
+             {"compliance_mode": "strict", "title_mode": "ai", "description_mode": "ai",
+              "cover_mode": "gemini_raw", "card_theme": "warm_paper"}),
         ]
         for name, desc, cfg in defaults:
             if not self.get_profile_by_name(name):
@@ -222,7 +227,7 @@ class OpenApiStore:
     _CAT_COLS = (
         "id", "cookie_id", "raw_title", "description", "price", "delivery_content", "image_url",
         "profile_id", "pipeline_json", "prepared_title", "prepared_description", "prepared_cover_path",
-        "prepared_at", "compliance_level", "status", "item_id", "error", "created_at", "published_at",
+        "cover_source", "prepared_at", "compliance_level", "status", "item_id", "error", "created_at", "published_at",
     )
 
     def _cat_row(self, r) -> Dict[str, Any]:
@@ -230,6 +235,7 @@ class OpenApiStore:
         d["created_at"] = str(d["created_at"] or "")
         d["published_at"] = str(d["published_at"]) if d["published_at"] else None
         d["prepared_at"] = str(d["prepared_at"]) if d["prepared_at"] else None
+        d["cover_source"] = str(d.get("cover_source") or "")
         try:
             d["pipeline"] = json.loads(d["pipeline_json"]) if d.get("pipeline_json") else None
         except Exception:
@@ -272,18 +278,55 @@ class OpenApiStore:
         prepared_cover_path: str = "",
         compliance_level: str = "GREEN",
         status: str = "ready",
+        cover_source: str = "",
     ) -> None:
         self.ensure_tables()
         with self.db.lock:
             c = self.db.conn.cursor()
             c.execute(
                 """UPDATE product_catalog
-                   SET prepared_title=?, prepared_description=?, prepared_cover_path=?,
+                   SET prepared_title=?, prepared_description=?, prepared_cover_path=?, cover_source=?,
                        compliance_level=?, status=?, error='', prepared_at=CURRENT_TIMESTAMP
                    WHERE id=?""",
-                (prepared_title, prepared_description, prepared_cover_path, compliance_level, status, entry_id),
+                (prepared_title, prepared_description, prepared_cover_path, cover_source,
+                 compliance_level, status, entry_id),
             )
             self.db.conn.commit()
+
+    def update_catalog_cover(self, entry_id: int, prepared_cover_path: str, cover_source: str) -> None:
+        self.ensure_tables()
+        with self.db.lock:
+            c = self.db.conn.cursor()
+            c.execute(
+                """UPDATE product_catalog
+                   SET prepared_cover_path=?, cover_source=?, prepared_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (prepared_cover_path, cover_source, entry_id),
+            )
+            self.db.conn.commit()
+
+    def count_gemini_ready(self, cookie_id: str) -> int:
+        self.ensure_tables()
+        with self.db.lock:
+            c = self.db.conn.cursor()
+            c.execute(
+                "SELECT COUNT(*) FROM product_catalog WHERE cookie_id=? AND status='ready' AND cover_source='gemini_ready'",
+                (cookie_id,),
+            )
+            return int(c.fetchone()[0])
+
+    def next_gemini_pending_entry(self, cookie_id: str) -> Optional[Dict[str, Any]]:
+        self.ensure_tables()
+        with self.db.lock:
+            c = self.db.conn.cursor()
+            c.execute(
+                f"SELECT {', '.join(self._CAT_COLS)} FROM product_catalog "
+                "WHERE cookie_id=? AND status='ready' AND cover_source='gemini_pending' "
+                "ORDER BY id LIMIT 1",
+                (cookie_id,),
+            )
+            r = c.fetchone()
+            return self._cat_row(r) if r else None
 
     def update_catalog_prepared_text(
         self, entry_id: int, prepared_title: str, prepared_description: str, price: Optional[float] = None

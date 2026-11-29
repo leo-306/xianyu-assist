@@ -42,12 +42,16 @@ services:
       DEFAULT_AI_BASE_URL: "${DEFAULT_AI_BASE_URL:-https://dashscope.aliyuncs.com/compatible-mode/v1}"
       AI_REQUEST_TIMEOUT: "${AI_REQUEST_TIMEOUT:-30}"
       AI_MAX_TOKENS: "${AI_MAX_TOKENS:-800}"
+      AUTO_CHAT_URL: "${AUTO_CHAT_URL:-http://host.docker.internal:17321}"
+      GEMINI_COVER_BUFFER: "${GEMINI_COVER_BUFFER:-8}"
       WEBSOCKET_URL: "${WEBSOCKET_URL:-wss://wss-goofish.dingtalk.com/}"
       HEARTBEAT_INTERVAL: "${HEARTBEAT_INTERVAL:-15}"
       HEARTBEAT_TIMEOUT: "${HEARTBEAT_TIMEOUT:-5}"
       TOKEN_REFRESH_INTERVAL: "${TOKEN_REFRESH_INTERVAL:-3600}"
       TOKEN_RETRY_INTERVAL: "${TOKEN_RETRY_INTERVAL:-300}"
       MESSAGE_EXPIRE_TIME: "${MESSAGE_EXPIRE_TIME:-300000}"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     networks:
       - xianyu-network
     healthcheck:

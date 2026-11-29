@@ -2,19 +2,32 @@
 
 from __future__ import annotations
 
+import asyncio
+import io
 import json
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 from loguru import logger
+from PIL import Image
 
 from app.services.compliance_checker import ComplianceChecker
+from app.services.gemini_cover_client import build_gemini_cover_prompt, generate_gemini_cover
 from app.services.item_lifecycle import ValidationFailure, XianyuItemLifecycleService
 from app.services.open_api_store import OpenApiStore
-from app.services.pre_publish_pipeline import PipelineResult, PrePublishPipelineConfig, run_pipeline
+from app.services.pre_publish_pipeline import (
+    DEFAULT_CARD_PROMPT,
+    GeminiCoverFn,
+    PipelineResult,
+    PrePublishPipelineConfig,
+    default_ai_fn,
+    run_pipeline,
+)
 
 CAPTURED_PAYLOAD = os.path.join("data", "captured_publish_payload.json")
 PREPARED_COVER_DIR = os.path.join("data", "prepared_covers")
+DEFAULT_GEMINI_COVER_BUFFER = int(os.getenv("GEMINI_COVER_BUFFER", "8"))
 
 
 def resolve_pipeline_config(
@@ -51,13 +64,23 @@ def default_location(db) -> Dict[str, Any]:
 
 
 async def prepare_item(
-    svc_store: OpenApiStore, db, req: Dict[str, Any]
+    svc_store: OpenApiStore,
+    db,
+    req: Dict[str, Any],
+    *,
+    defer_gemini_cover: bool = False,
+    gemini_fn: Optional[GeminiCoverFn] = None,
 ) -> PipelineResult:
     cfg = resolve_pipeline_config(svc_store, req.get("profile_id"), req.get("pipeline"))
     return await run_pipeline(
-        cfg, req.get("title") or "", req.get("description") or "",
-        has_images=bool(req.get("images")), cookie_id=req.get("cookie_id", ""),
+        cfg,
+        req.get("title") or "",
+        req.get("description") or "",
+        has_images=bool(req.get("images")),
+        cookie_id=req.get("cookie_id", ""),
         checker=ComplianceChecker.from_settings(db),
+        defer_gemini_cover=defer_gemini_cover,
+        gemini_fn=gemini_fn,
     )
 
 
@@ -125,7 +148,8 @@ async def create_item(
             res.compliance["risk_level"], "ready", pipeline=req.get("pipeline"))
         cover_path = save_prepared_cover(entry_id, res.cover_image_bytes) if res.cover_image_bytes else ""
         store.save_catalog_prepared(
-            entry_id, res.final_title, res.final_description, cover_path, res.compliance["risk_level"], "ready"
+            entry_id, res.final_title, res.final_description, cover_path,
+            res.compliance["risk_level"], "ready", cover_source=res.cover_source,
         )
         return {"item_id": None, "listing_status": "draft", "catalog_id": entry_id,
                 "final_title": res.final_title, "final_description": res.final_description,
@@ -138,7 +162,7 @@ async def create_item(
     for src in images_src:
         uploaded.append(await lifecycle.upload_item_image(cookie_id, src))
     if not uploaded:
-        raise ValidationFailure("未提供图片：请传 images，或将 cover_mode 设为 template_card/ai_card")
+        raise ValidationFailure("未提供图片：请传 images，或将 cover_mode 设为 template_card/ai_card/gemini_raw")
 
     loc = req.get("location") or default_location(db)
     published = await lifecycle.publish_item(cookie_id, {
@@ -165,8 +189,18 @@ async def create_item(
 def save_prepared_cover(entry_id: int, cover_bytes: bytes) -> str:
     os.makedirs(PREPARED_COVER_DIR, exist_ok=True)
     path = os.path.join(PREPARED_COVER_DIR, f"cat_{entry_id}.jpg")
+    out_bytes = cover_bytes
+    if cover_bytes.startswith(b"\x89PNG"):
+        try:
+            with Image.open(io.BytesIO(cover_bytes)) as img:
+                rgb = img.convert("RGB")
+                buf = io.BytesIO()
+                rgb.save(buf, "JPEG", quality=92)
+                out_bytes = buf.getvalue()
+        except Exception:
+            out_bytes = cover_bytes
     with open(path, "wb") as f:
-        f.write(cover_bytes)
+        f.write(out_bytes)
     return path
 
 
@@ -176,6 +210,10 @@ async def pregenerate_catalog_entry(
     entry_id: int,
     override_profile_id: Optional[int] = None,
     override_pipeline: Optional[Dict[str, Any]] = None,
+    *,
+    defer_gemini_if_buffer_full: bool = False,
+    buffer_limit: Optional[int] = None,
+    gemini_fn: Optional[GeminiCoverFn] = None,
 ) -> Dict[str, Any]:
     """对单条货盘执行上架前流水线（生成标题、描述、封面图）并固化存入待发池。"""
     from app.services.pre_publish_pipeline import ComplianceRejectedError
@@ -185,15 +223,27 @@ async def pregenerate_catalog_entry(
         raise ValidationFailure(f"货盘条目 {entry_id} 不存在")
     prof_id = override_profile_id if override_profile_id is not None else e.get("profile_id")
     pipe = override_pipeline if override_pipeline is not None else e.get("pipeline")
+    cfg = resolve_pipeline_config(store, prof_id, pipe)
+    defer_gemini = False
+    if defer_gemini_if_buffer_full and cfg.cover_mode == "gemini_raw":
+        limit = DEFAULT_GEMINI_COVER_BUFFER if buffer_limit is None else int(buffer_limit)
+        defer_gemini = store.count_gemini_ready(e["cookie_id"]) >= max(0, limit)
+
     try:
-        res = await prepare_item(store, db, {
-            "cookie_id": e["cookie_id"],
-            "title": e["raw_title"],
-            "description": e.get("description") or "",
-            "images": [e["image_url"]] if e.get("image_url") else [],
-            "profile_id": prof_id,
-            "pipeline": pipe,
-        })
+        res = await prepare_item(
+            store,
+            db,
+            {
+                "cookie_id": e["cookie_id"],
+                "title": e["raw_title"],
+                "description": e.get("description") or "",
+                "images": [e["image_url"]] if e.get("image_url") else [],
+                "profile_id": prof_id,
+                "pipeline": pipe,
+            },
+            defer_gemini_cover=defer_gemini,
+            gemini_fn=gemini_fn,
+        )
     except ComplianceRejectedError as exc:
         store.update_catalog_status(entry_id, "blocked", error=str(exc))
         raise
@@ -211,15 +261,53 @@ async def pregenerate_catalog_entry(
         cover_path,
         res.compliance["risk_level"],
         "ready",
+        cover_source=res.cover_source,
     )
     return {
         "entry_id": entry_id,
         "prepared_title": res.final_title,
         "prepared_description": res.final_description,
         "prepared_cover_path": cover_path,
+        "cover_source": res.cover_source,
         "compliance": res.compliance,
         "warnings": res.warnings,
     }
+
+
+async def upgrade_catalog_gemini_cover(
+    store: OpenApiStore,
+    db,
+    entry_id: int,
+    *,
+    gemini_fn: Optional[GeminiCoverFn] = None,
+) -> Dict[str, Any]:
+    """将单条 gemini_pending 货盘的封面升级为真实 Gemini 海报（不改动已生成的标题与正文）。"""
+    e = store.get_catalog_entry(entry_id)
+    if not e:
+        raise ValidationFailure(f"货盘条目 {entry_id} 不存在")
+    cfg = resolve_pipeline_config(store, e.get("profile_id"), e.get("pipeline"))
+    title = (e.get("prepared_title") or e["raw_title"]).strip()
+    sub: Optional[str] = None
+    bullets: List[str] = []
+    try:
+        ai_fn = default_ai_fn(e["cookie_id"], cfg.ai_provider_override)
+        out = await asyncio.to_thread(ai_fn, DEFAULT_CARD_PROMPT.replace("{title}", title), 800)
+        for line in out.splitlines():
+            m = re.match(r"\s*(副标题|亮点)\s*[:：]\s*(.+)", line)
+            if m:
+                if m.group(1) == "亮点":
+                    bullets.append(m.group(2).strip())
+                elif m.group(1) == "副标题":
+                    sub = m.group(2).strip()
+    except Exception:
+        pass
+
+    prompt = build_gemini_cover_prompt(title, sub, bullets, cfg.card_theme)
+    gen_fn = gemini_fn or generate_gemini_cover
+    img_bytes = await gen_fn(prompt)
+    cover_path = save_prepared_cover(entry_id, img_bytes)
+    store.update_catalog_cover(entry_id, cover_path, "gemini_ready")
+    return {"entry_id": entry_id, "prepared_cover_path": cover_path, "cover_source": "gemini_ready"}
 
 
 async def publish_prepared_catalog_entry(

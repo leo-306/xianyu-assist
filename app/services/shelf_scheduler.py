@@ -20,13 +20,19 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from app.services.compliance_checker import ComplianceChecker
+from app.services.gemini_cover_client import GeminiBridgeUnavailableError, GeminiCoverError
 from app.services.item_lifecycle import (
     AccountOfflineError,
     LifecycleError,
     RiskBlockedError,
     XianyuItemLifecycleService,
 )
-from app.services.item_publisher import pregenerate_catalog_entry, publish_prepared_catalog_entry, resolve_pipeline_config
+from app.services.item_publisher import (
+    pregenerate_catalog_entry,
+    publish_prepared_catalog_entry,
+    resolve_pipeline_config,
+    upgrade_catalog_gemini_cover,
+)
 from app.services.open_api_store import OpenApiStore
 
 SETTING_KEY = "shelf_scheduler_config"
@@ -37,6 +43,7 @@ DEFAULT_ACCOUNT_CFG = {
     "window_end": "22:00",
     "min_gap_minutes": 30,
     "profile_id": None,
+    "gemini_cover_buffer": 8,
     "stale_enabled": False,
     "stale_days": 14,
     "stale_action": "downshelf",
@@ -55,6 +62,8 @@ class ShelfScheduler:
         self.last_run: Dict[str, Any] = {}
         self._stale_checked_day: Dict[str, str] = {}
         self._next_jitter_sec: Dict[str, float] = {}
+        self._gemini_lock = asyncio.Lock()
+        self._gemini_backoff_until: float = 0.0
         self._task: Optional[asyncio.Task] = None
 
     # ---- config ----
@@ -93,13 +102,16 @@ class ShelfScheduler:
         return True
 
     def _pick_ready_candidate(self, cookie_id: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """优先从绿线货盘池选取；若配置了自动脱敏预设（template/ai），也可处理黄线条目。"""
+        """优先选取封面已彻底就绪（含 gemini_ready）的绿线条目；缓冲耗尽时回退至 gemini_pending。"""
         candidates = self.store.list_catalog(cookie_id, "ready", limit=50)
         if not candidates:
             return None
-        for entry in candidates:
-            if entry.get("compliance_level") == "GREEN":
-                return entry
+        greens = [e for e in candidates if e.get("compliance_level") == "GREEN"]
+        if greens:
+            for entry in greens:
+                if entry.get("cover_source") != "gemini_pending":
+                    return entry
+            return greens[0]
         for entry in candidates:
             if entry.get("compliance_level") == "YELLOW":
                 prof_id = entry.get("profile_id") or cfg.get("profile_id")
@@ -115,6 +127,13 @@ class ShelfScheduler:
         e = self._pick_ready_candidate(cookie_id, cfg)
         if not e:
             return None
+        if e.get("cover_source") == "gemini_pending" and time.time() >= self._gemini_backoff_until:
+            try:
+                async with self._gemini_lock:
+                    await upgrade_catalog_gemini_cover(self.store, self.db, e["id"])
+                e = self.store.get_catalog_entry(e["id"]) or e
+            except Exception as exc:
+                logger.warning(f"货盘 #{e['id']} 发布前即时生成 Gemini 海报未就绪，自动使用本地兜底卡片上架: {exc}")
         try:
             out = await publish_prepared_catalog_entry(
                 self.lifecycle, self.store, self.db, e, fallback_profile_id=cfg.get("profile_id")
@@ -131,6 +150,34 @@ class ShelfScheduler:
             self.store.update_catalog_status(e["id"], "failed", error=str(exc))
             logger.warning(f"货盘 {e['id']} 发布失败: {exc}")
             return {"catalog_id": e["id"], "error": str(exc)}
+
+    async def replenish_gemini_buffer(self, cookie_id: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """省额度滑动水位线：当 gemini_ready 数量低于缓冲阈值时，每次后台巡检慢速补生成 1 张 Gemini 海报。"""
+        buffer_limit = int(cfg.get("gemini_cover_buffer", 8))
+        if buffer_limit <= 0 or time.time() < self._gemini_backoff_until:
+            return None
+        ready_cnt = self.store.count_gemini_ready(cookie_id)
+        if ready_cnt >= buffer_limit:
+            return None
+        nxt = self.store.next_gemini_pending_entry(cookie_id)
+        if not nxt or self._gemini_lock.locked():
+            return None
+        async with self._gemini_lock:
+            try:
+                await upgrade_catalog_gemini_cover(self.store, self.db, nxt["id"])
+                new_cnt = self.store.count_gemini_ready(cookie_id)
+                logger.info(
+                    f"Gemini 封面缓冲池已补充 #{nxt['id']}（当前水位 {new_cnt}/{buffer_limit}）"
+                )
+                return {"upgraded_catalog_id": nxt["id"], "gemini_ready_count": new_cnt, "buffer_limit": buffer_limit}
+            except GeminiBridgeUnavailableError as exc:
+                self._gemini_backoff_until = time.time() + 600
+                logger.debug(f"本机 auto-chat 未在线，Gemini 缓冲补充暂停 10 分钟: {exc}")
+                return {"deferred": str(exc)}
+            except GeminiCoverError as exc:
+                self._gemini_backoff_until = time.time() + 300
+                logger.warning(f"补充 Gemini 封面 #{nxt['id']} 暂未成功（5 分钟后重试，保留兜底卡片）: {exc}")
+                return {"retry_later": str(exc)}
 
     def find_stale_items(self, cookie_id: str, days: int) -> List[Dict[str, Any]]:
         """检测上架满 N 天、无订单记录且近期 N 天内无咨询消息活动的在售商品。"""
@@ -200,6 +247,10 @@ class ShelfScheduler:
             try:
                 if self.due_for_publish(cookie_id, cfg, now):
                     report[cookie_id] = await self.publish_next(cookie_id, cfg)
+                if cfg["enabled"]:
+                    buf_rep = await self.replenish_gemini_buffer(cookie_id, cfg)
+                    if buf_rep:
+                        report[f"{cookie_id}:gemini_buffer"] = buf_rep
                 today = (now or datetime.now()).strftime("%Y-%m-%d")
                 if cfg["stale_enabled"] and self._stale_checked_day.get(cookie_id) != today:
                     self._stale_checked_day[cookie_id] = today
@@ -222,7 +273,11 @@ class ShelfScheduler:
         logger.info(f"检测到 {len(pending)} 条未完成预生成的入池商品，后台自动续跑生成...")
         for idx, item in enumerate(pending):
             try:
-                await pregenerate_catalog_entry(self.store, self.db, item["id"])
+                buf_limit = int(self.account_cfg(item["cookie_id"]).get("gemini_cover_buffer", 8))
+                await pregenerate_catalog_entry(
+                    self.store, self.db, item["id"],
+                    defer_gemini_if_buffer_full=True, buffer_limit=buf_limit,
+                )
             except Exception as exc:
                 logger.warning(f"续跑预生成 #{item['id']} 失败: {exc}")
             if idx < len(pending) - 1:

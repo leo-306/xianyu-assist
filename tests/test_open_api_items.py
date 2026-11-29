@@ -66,6 +66,10 @@ class OpenApiTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = DBManager(str(Path(self.tmp.name) / "t.db"))
         self.db.save_cookie("acc1", "unb=1; _m_h5_tk=a_1")
+        self.db.set_system_setting(
+            "open_api_default_location",
+            '{"prov":"浙江省","city":"杭州市","area":"余杭区","division_id":330110,"gps":"120.0,30.2","poi_id":"","poi_name":"杭州"}',
+        )
         self.store = OpenApiStore(self.db)
         self.store.ensure_tables()
         self.svc = StubLifecycle(self.db)
@@ -106,7 +110,8 @@ class OpenApiTests(unittest.TestCase):
 
     def test_seeded_profiles(self):
         names = [p["name"] for p in self.client.get("/api/v1/open/profiles", headers=self.h).json()["data"]]
-        self.assertEqual(len(names), 3)
+        self.assertEqual(len(names), 4)
+        self.assertIn("预设D-Gemini海报全自动", names)
 
     def test_create_item_raw_passthrough_with_delivery_bind(self):
         r = self.client.post("/api/v1/open/items", headers=self.h, json={

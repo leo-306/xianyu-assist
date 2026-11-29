@@ -1,0 +1,173 @@
+import io
+import os
+import sqlite3
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+
+from app.services import item_publisher
+from app.services.gemini_cover_client import (
+    GeminiBridgeUnavailableError,
+    _should_reload_only,
+    build_gemini_cover_prompt,
+)
+from app.services.open_api_store import OpenApiStore
+from app.services.pre_publish_pipeline import PrePublishPipelineConfig, run_pipeline
+from app.services.shelf_scheduler import ShelfScheduler
+
+
+def _fake_png_bytes() -> bytes:
+    img = Image.new("RGBA", (64, 64), (245, 238, 228, 255))
+    buf = io.BytesIO()
+    img.save(buf, "PNG")
+    return buf.getvalue()
+
+
+def _fake_ai(prompt: str, max_tokens: int = 800) -> str:
+    if "副标题" in prompt:
+        return "副标题：Web全栈参考\n亮点：结构清晰\n亮点：附说明文档\n亮点：即学即用"
+    if "标题" in prompt and "改写" in prompt:
+        return "表白墙前端学习参考工程"
+    return "这是一份表白墙前端学习参考资料，拍下自动发送网盘链接，电子资料发出后不支持无理由退换。"
+
+
+class _MiniDB:
+    def __init__(self):
+        self.conn = sqlite3.connect(":memory:", check_same_thread=False)
+        self.lock = threading.RLock()
+        self._settings = {}
+
+    def get_system_setting(self, key: str):
+        return self._settings.get(key)
+
+    def set_system_setting(self, key: str, val: str, desc: str = ""):
+        self._settings[key] = val
+
+
+class _FakeLifecycle:
+    async def upload_item_image(self, cookie_id, src):
+        return {"url": "https://img.alicdn.com/test.jpg", "widthSize": 1024, "heightSize": 1024}
+
+    async def publish_item(self, cookie_id, payload):
+        return {"item_id": "9900112233", "listing_status": "on_sale"}
+
+
+class GeminiCoverAndBufferTests(unittest.IsolatedAsyncioTestCase):
+    def test_prompt_has_title_and_safety_constraints(self):
+        p = build_gemini_cover_prompt(
+            "LoveCards表白墙源码学习参考资料",
+            "Web全栈 · 学习工程",
+            ["结构清晰", "附部署说明"],
+            theme="warm_paper",
+        )
+        self.assertIn("LoveCards表白墙源码", p)
+        self.assertIn("Web全栈 · 学习工程", p)
+        self.assertIn("不要出现闲鱼 Logo", p)
+        self.assertIn("终身更新", p)
+        self.assertIn("不要在样机小卡片内部写微小文字", p)
+
+    def test_reload_only_detection_saves_quota(self):
+        self.assertTrue(
+            _should_reload_only({
+                "conversationUrl": "https://gemini.google.com/app/fdd1c99ae24b4ea6",
+                "errorMessage": "Error: Timed out waiting for the download to start.",
+            })
+        )
+        self.assertFalse(
+            _should_reload_only({
+                "conversationUrl": "https://gemini.google.com/app",
+                "errorMessage": "Error: Timed out waiting for the download to start.",
+            })
+        )
+        self.assertFalse(
+            _should_reload_only({
+                "conversationUrl": "https://gemini.google.com/app/fdd1c99ae24b4ea6",
+                "errorMessage": "Gemini returned an error.",
+            })
+        )
+
+    async def test_pipeline_gemini_raw_ready_deferred_and_offline_fallback(self):
+        calls = []
+
+        async def ok_gemini(prompt: str) -> bytes:
+            calls.append(prompt)
+            return _fake_png_bytes()
+
+        cfg = PrePublishPipelineConfig(title_mode="ai", description_mode="ai", cover_mode="gemini_raw")
+        r1 = await run_pipeline(cfg, "表白墙练习工程", "", ai_fn=_fake_ai, gemini_fn=ok_gemini)
+        self.assertEqual(r1.cover_source, "gemini_ready")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(r1.cover_image_bytes.startswith(b"\x89PNG"))
+
+        # 水位线已满时延后调用 Gemini，先用本地卡片兜底
+        r2 = await run_pipeline(
+            cfg, "表白墙练习工程2", "", ai_fn=_fake_ai, gemini_fn=ok_gemini, defer_gemini_cover=True
+        )
+        self.assertEqual(r2.cover_source, "gemini_pending")
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(r2.cover_image_bytes.startswith(b"\xff\xd8"))
+
+        # auto-chat 未启动时自动降级本地卡片并保持 gemini_pending 待后续自动升级
+        async def offline_gemini(_prompt: str) -> bytes:
+            raise GeminiBridgeUnavailableError("auto-chat offline")
+
+        r3 = await run_pipeline(cfg, "表白墙练习工程3", "", ai_fn=_fake_ai, gemini_fn=offline_gemini)
+        self.assertEqual(r3.cover_source, "gemini_pending")
+        self.assertTrue(r3.cover_image_bytes.startswith(b"\xff\xd8"))
+        self.assertTrue(any("暂未就绪" in w for w in r3.warnings))
+
+    async def test_sliding_waterline_buffer_limits_upfront_gemini_and_replenishes(self):
+        db = _MiniDB()
+        store = OpenApiStore(db)
+        store.ensure_tables()
+        gemini_Prof = store.get_profile_by_name("预设D-Gemini海报全自动")
+        self.assertIsNotNone(gemini_Prof)
+
+        gemini_calls = []
+
+        async def fake_gemini(prompt: str) -> bytes:
+            gemini_calls.append(prompt)
+            return _fake_png_bytes()
+
+        async def _mock_upgrade(s, d, eid):
+            return await item_publisher.upgrade_catalog_gemini_cover(s, d, eid, gemini_fn=fake_gemini)
+
+        with tempfile.TemporaryDirectory() as tmpdir, \
+             patch.object(item_publisher, "PREPARED_COVER_DIR", tmpdir), \
+             patch("app.services.pre_publish_pipeline.default_ai_fn", return_value=_fake_ai), \
+             patch("app.services.item_publisher.default_ai_fn", return_value=_fake_ai), \
+             patch("app.services.shelf_scheduler.upgrade_catalog_gemini_cover", side_effect=_mock_upgrade):
+
+            ids = []
+            for i in range(4):
+                eid = store.add_catalog_entry(
+                    "acc1", f"纯前端练习项目{i+1}", 9.9, "", "", "", gemini_Prof["id"], "GREEN", "preparing"
+                )
+                ids.append(eid)
+                await item_publisher.pregenerate_catalog_entry(
+                    store, db, eid, defer_gemini_if_buffer_full=True, buffer_limit=2, gemini_fn=fake_gemini
+                )
+
+            # 4 个条目全部 ready，但只消耗了 2 次 Gemini 生图额度！
+            self.assertEqual(len(gemini_calls), 2)
+            self.assertEqual(store.count_gemini_ready("acc1"), 2)
+            e1 = store.get_catalog_entry(ids[0])
+            e3 = store.get_catalog_entry(ids[2])
+            self.assertEqual(e1["cover_source"], "gemini_ready")
+            self.assertEqual(e3["cover_source"], "gemini_pending")
+            self.assertTrue(os.path.isfile(e1["prepared_cover_path"]))
+            self.assertTrue(os.path.isfile(e3["prepared_cover_path"]))
+
+            # 模拟第 1 件商品已定时发布上架 -> gemini_ready 降为 1 (< buffer_limit=2)
+            store.update_catalog_status(ids[0], "published", "1100001")
+            self.assertEqual(store.count_gemini_ready("acc1"), 1)
+
+            sched = ShelfScheduler(db, store, _FakeLifecycle())
+            rep = await sched.replenish_gemini_buffer("acc1", {"enabled": True, "gemini_cover_buffer": 2})
+            self.assertEqual(rep["upgraded_catalog_id"], ids[2])
+            self.assertEqual(store.count_gemini_ready("acc1"), 2)
+            self.assertEqual(len(gemini_calls), 3)
+            self.assertEqual(store.get_catalog_entry(ids[2])["cover_source"], "gemini_ready")

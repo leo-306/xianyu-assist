@@ -81,8 +81,8 @@ flowchart LR
 | `compliance_mode` | `"strict"` \| `"warn"` \| `"off"` | `"strict"` | • `strict`：命中红线违禁词直接报错拦截；若开启了 AI/模板改写，对改写后文本二次校验<br>• `warn`：仅在响应 `warnings` 返回命中词，不阻断<br>• `off`：跳过本地词库扫描 |
 | `title_mode` | `"raw"` \| `"template"` \| `"ai"` | `"raw"` | • **`raw`（免 AI）**：原样采用请求传入的 `title`<br>• **`template`（免 AI）**：用规则词典替换黄线词并套用标题模板<br>• **`ai`**：调用大模型把粗糙原始标题改写为合规闲鱼标题（`≤30字`） |
 | `description_mode` | `"raw"` \| `"template"` \| `"ai"` | `"raw"` | • **`raw`（免 AI）**：原样采用请求传入的 `description`（为空时使用 `title`）<br>• **`template`（免 AI）**：在 `description` 末尾自动拼接 `append_footer_template`（如免责/不退换声明）<br>• **`ai`**：调用大模型根据标题与补充信息生成完整种草/学习资料详情文案 |
-| `cover_mode` | `"provided"` \| `"template_card"` \| `"ai_card"` | `"provided"` | • **`provided`（免生图）**：直接使用请求传入的 `images`（URL / Base64 / 本地路径）<br>• **`template_card`（免 AI）**：当未传图或显式指定时，用 Pillow + 中文字体直接把标题排版渲染成封面卡片图<br>• **`ai_card`**：先让 AI 提炼副标题与 3 条核心卖点，再渲染成高颜值知识卡片首图 |
-| `card_theme` | `"warm_paper"` \| `"clean_white"` \| `"dark_tech"` | `"warm_paper"` | 控制 `template_card` / `ai_card` 本地渲染器的视觉配色风格 |
+| `cover_mode` | `"provided"` \| `"template_card"` \| `"ai_card"` \| `"gemini_raw"` | `"provided"` | • **`provided`（免生图）**：直接使用请求传入的 `images`（URL / Base64 / 本地路径）<br>• **`template_card`（免 AI）**：当未传图或显式指定时，用 Pillow + 中文字体直接把标题排版渲染成封面卡片图<br>• **`ai_card`**：先让 AI 提炼副标题与 3 条核心卖点，再渲染成高颜值知识卡片首图<br>• **`gemini_raw`（Gemini Plus 联动）**：通过本机 `auto-chat` 桥接调用 Gemini 网页端直出 1:1 海报封面，配合滑动水位线缓冲池（默认 8 件）按排期惰性补图，桥接离线时自动降级本地知识卡片不卡壳 |
+| `card_theme` | `"warm_paper"` \| `"clean_white"` \| `"dark_tech"` \| `"sage_note"` | `"warm_paper"` | 控制 `template_card` / `ai_card` 本地渲染器及 `gemini_raw` 海报的视觉配色风格 |
 
 ### 典型调用组合示例
 1. **场景 1：外部已有完整图文，纯当标准闲鱼发品 API 用（零 AI 介入）**

@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from app.services import item_publisher
 from app.services.compliance_checker import ComplianceChecker
+from app.services.gemini_cover_client import GeminiBridgeUnavailableError, resolve_auto_chat_url
 from app.services.item_lifecycle import LifecycleError, RiskBlockedError, XianyuItemLifecycleService
 from app.services.open_api_auth import create_open_api_auth
 from app.services.open_api_store import OpenApiStore
@@ -23,6 +24,7 @@ from app.services.pre_publish_pipeline import (
     AIProviderOverride,
     CardThemeLiteral,
     ComplianceRejectedError,
+    CoverModeLiteral,
     PrePublishPipelineConfig,
 )
 from app.services.shelf_scheduler import ShelfScheduler
@@ -47,7 +49,7 @@ class PipelineInlineIn(BaseModel):
     compliance_mode: Optional[Literal["strict", "warn", "off"]] = None
     title_mode: Optional[Literal["raw", "template", "ai"]] = None
     description_mode: Optional[Literal["raw", "template", "ai"]] = None
-    cover_mode: Optional[Literal["provided", "template_card", "ai_card"]] = None
+    cover_mode: Optional[CoverModeLiteral] = None
     ai_provider_override: Optional[AIProviderOverride] = None
     title_prompt_template: Optional[str] = None
     description_prompt_template: Optional[str] = None
@@ -708,16 +710,38 @@ class CatalogUpdateIn(BaseModel):
     price: Optional[float] = Field(default=None, gt=0)
 
 
+def _account_gemini_buffer(db, cookie_id: str) -> int:
+    raw = db.get_system_setting("shelf_scheduler_config")
+    try:
+        cfg = json.loads(raw) if raw else {}
+        acc = (cfg.get("accounts") or {}).get(cookie_id) or {}
+        if "gemini_cover_buffer" in acc:
+            return int(acc["gemini_cover_buffer"])
+    except Exception:
+        pass
+    return item_publisher.DEFAULT_GEMINI_COVER_BUFFER
+
+
 async def _bg_prepare_catalog_batch(
     store: OpenApiStore,
     db,
+    cookie_id: str,
     entry_ids: List[int],
     profile_id: Optional[int],
     inline_pipe: Optional[Dict[str, Any]],
 ) -> None:
+    buf_limit = _account_gemini_buffer(db, cookie_id)
     for idx, eid in enumerate(entry_ids):
         try:
-            await item_publisher.pregenerate_catalog_entry(store, db, eid, profile_id, inline_pipe)
+            await item_publisher.pregenerate_catalog_entry(
+                store,
+                db,
+                eid,
+                profile_id,
+                inline_pipe,
+                defer_gemini_if_buffer_full=True,
+                buffer_limit=buf_limit,
+            )
         except Exception:
             # pregenerate_catalog_entry 已将条目更新为 blocked 或 failed
             pass
@@ -756,7 +780,9 @@ def _enqueue_catalog_import(
             to_prepare.append(eid)
         results.append({"id": eid, "raw_title": it.raw_title, "status": status, "compliance": rep.to_dict()})
     if to_prepare:
-        background_tasks.add_task(_bg_prepare_catalog_batch, store, db, to_prepare, body.profile_id, inline_pipe)
+        background_tasks.add_task(
+            _bg_prepare_catalog_batch, store, db, body.cookie_id, to_prepare, body.profile_id, inline_pipe
+        )
     return results
 
 
@@ -773,6 +799,7 @@ class SchedulerAccountCfg(BaseModel):
     window_end: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
     min_gap_minutes: int = Field(default=30, ge=1, le=600)
     profile_id: Optional[int] = None
+    gemini_cover_buffer: int = Field(default=8, ge=0, le=50)
     stale_enabled: bool = False
     stale_days: int = Field(default=14, ge=1, le=365)
     stale_action: Literal["downshelf", "downshelf_reshelf", "reshelf_retitled"] = "downshelf"
@@ -963,5 +990,13 @@ def create_open_api_admin_router(
     @router.post("/scheduler/tick")
     async def scheduler_tick(_: Dict = Depends(admin)):
         return {"success": True, "report": await scheduler.tick()}
+
+    @router.get("/gemini-bridge/status")
+    async def gemini_bridge_status(_: Dict = Depends(admin)):
+        try:
+            url = await resolve_auto_chat_url(timeout_sec=2.0)
+            return {"success": True, "online": True, "url": url}
+        except GeminiBridgeUnavailableError as exc:
+            return {"success": True, "online": False, "message": str(exc)}
 
     return router

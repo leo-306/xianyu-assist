@@ -12,6 +12,7 @@ import {
   getCatalog,
   getCatalogCover,
   getComplianceWordlist,
+  getGeminiBridgeStatus,
   getPublishProfiles,
   getShelfScheduler,
   importCatalog,
@@ -96,6 +97,7 @@ const PublishCenter: React.FC = () => {
   const [customYellow, setCustomYellow] = useState('');
   const [customRep, setCustomRep] = useState('');
   const [builtinCounts, setBuiltinCounts] = useState({ red: 0, yellow: 0, replacements: 0 });
+  const [geminiBridgeOnline, setGeminiBridgeOnline] = useState<boolean | null>(null);
 
   const loadCatalog = async (cid = cookieId) => {
     const res = await getCatalog(cid || undefined);
@@ -119,10 +121,15 @@ const PublishCenter: React.FC = () => {
 
   useEffect(() => {
     (async () => {
-      const [accs, profs] = await Promise.all([getAccountDetails(), getPublishProfiles()]);
+      const [accs, profs, bridge] = await Promise.all([
+        getAccountDetails(),
+        getPublishProfiles(),
+        getGeminiBridgeStatus().catch(() => ({ success: false, online: false })),
+      ]);
       setAccounts(accs);
       const profList = profs.profiles || [];
       setProfiles(profList);
+      setGeminiBridgeOnline(Boolean(bridge?.online));
       const first = accs[0]?.id || '';
       setCookieId(first);
       await Promise.all([loadCatalog(first), loadSched(first), loadWordlist()]);
@@ -152,6 +159,11 @@ const PublishCenter: React.FC = () => {
   };
 
   const switchToAiPreset = () => {
+    const geminiProf = profiles.find(p => p.config.cover_mode === 'gemini_raw');
+    if (geminiProf && geminiBridgeOnline) {
+      applyProfile(geminiProf.id);
+      return;
+    }
     const aiProf = profiles.find(p => p.config.title_mode === 'ai' && p.config.cover_mode === 'ai_card');
     if (aiProf) {
       applyProfile(aiProf.id);
@@ -161,7 +173,7 @@ const PublishCenter: React.FC = () => {
         compliance_mode: 'strict',
         title_mode: 'ai',
         description_mode: 'ai',
-        cover_mode: 'ai_card',
+        cover_mode: geminiBridgeOnline ? 'gemini_raw' : 'ai_card',
         card_theme: 'warm_paper',
       });
     }
@@ -296,13 +308,15 @@ const PublishCenter: React.FC = () => {
 
   const defaultSched: SchedulerAccountConfig = {
     enabled: false, daily_quota: 3, window_start: '10:00', window_end: '22:00', min_gap_minutes: 30,
-    profile_id: null, stale_enabled: false, stale_days: 14, stale_action: 'downshelf', stale_dry_run: true,
+    profile_id: null, gemini_cover_buffer: 8, stale_enabled: false, stale_days: 14, stale_action: 'downshelf', stale_dry_run: true,
   };
   const s = sched || defaultSched;
   const patchSched = (patch: Partial<SchedulerAccountConfig>) => setSched({ ...s, ...patch });
 
-  const aiUsed = pipeline.title_mode === 'ai' || pipeline.description_mode === 'ai' || pipeline.cover_mode === 'ai_card';
+  const aiUsed = pipeline.title_mode === 'ai' || pipeline.description_mode === 'ai' || pipeline.cover_mode === 'ai_card' || pipeline.cover_mode === 'gemini_raw';
   const readyCount = catalog.filter(c => c.status === 'ready').length;
+  const geminiReadyCount = catalog.filter(c => c.status === 'ready' && c.cover_source === 'gemini_ready').length;
+  const geminiPendingCount = catalog.filter(c => c.status === 'ready' && c.cover_source === 'gemini_pending').length;
   const preparingCount = catalog.filter(c => c.status === 'preparing').length;
   const publishedCount = catalog.filter(c => c.status === 'published').length;
 
@@ -345,12 +359,22 @@ const PublishCenter: React.FC = () => {
           <SelectField label="正文处理" value={pipeline.description_mode} onChange={v => setPipeline({ ...pipeline, description_mode: v as any })}
             options={[['raw', '原样直通'], ['template', '拼接声明模板'], ['ai', 'AI 生成']]} />
           <SelectField label="封面图" value={pipeline.cover_mode} onChange={v => setPipeline({ ...pipeline, cover_mode: v as any })}
-            options={[['provided', '使用原图'], ['template_card', '自动知识卡片'], ['ai_card', 'AI 提炼卡片']]} />
-          <SelectField label="卡片配色" value={pipeline.card_theme || 'warm_paper'} onChange={v => setPipeline({ ...pipeline, card_theme: v as any })}
+            options={[
+              ['provided', '使用原图'],
+              ['template_card', '自动知识卡片'],
+              ['ai_card', 'AI 提炼卡片'],
+              ['gemini_raw', 'Gemini Plus 1:1海报直出'],
+            ]} />
+          <SelectField label="卡片/海报风格" value={pipeline.card_theme || 'warm_paper'} onChange={v => setPipeline({ ...pipeline, card_theme: v as any })}
             options={[['warm_paper', '米白书卷'], ['clean_white', '极简浅灰'], ['dark_tech', '深色极客'], ['sage_note', '清透豆绿']]} />
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t border-gray-100 px-4 py-3 text-xs text-gray-500">
           {aiUsed ? <span className="text-amber-700">当前方案按需调用 AI（自动生成标题/描述/封面图）</span> : <span className="text-emerald-700">当前方案纯本地执行（零 Token 消耗）</span>}
+          {geminiBridgeOnline !== null && (
+            <span className={`rounded px-2 py-0.5 ${geminiBridgeOnline ? 'bg-indigo-50 text-indigo-700' : 'bg-gray-100 text-gray-500'}`}>
+              Gemini生图桥接：{geminiBridgeOnline ? '在线（支持省额度水位线缓冲）' : '未连接（将自动降级本地知识卡片）'}
+            </span>
+          )}
           <div className="ml-auto flex flex-wrap items-center gap-2">
             {profileId !== null && (
               <button type="button" onClick={() => void removeCurrentProfile()} className="rounded-md px-2 py-1 text-xs text-red-500 hover:bg-red-50">
@@ -387,8 +411,8 @@ const PublishCenter: React.FC = () => {
 
       <section className="section-panel">
         <SectionHeader
-          title={`待发预设商品池（待发 ${readyCount} · 生成中 ${preparingCount} · 已上架 ${publishedCount}）`}
-          description="批量上传商品后，系统自动在后台生成最终标题、描述文案与封面图并固化到本池；开启下方定时配额后每天自动从池中取件上架。"
+          title={`待发预设商品池（待发 ${readyCount}${preparingCount ? ` · 生成中 ${preparingCount}` : ''} · Gemini海报就绪 ${geminiReadyCount}/${s.gemini_cover_buffer ?? 8}${geminiPendingCount ? ` · 排队待升级 ${geminiPendingCount}` : ''} · 已上架 ${publishedCount}）`}
+          description="批量上传商品后，系统立即预生成全部标题与文案；若启用 Gemini 海报封面，仅维持缓冲水位线数量提前生图，每天发掉几件再慢速补几张，省额度且断连自动降级不卡壳。"
           icon={Rocket}
           actions={(
             <div className="flex items-center gap-2">
@@ -435,8 +459,14 @@ const PublishCenter: React.FC = () => {
                     </span>
                   )}
                   {e.has_prepared_cover && (
-                    <span className="inline-flex items-center gap-0.5 rounded bg-purple-50 px-1.5 py-0.5 text-xs text-purple-700">
-                      <ImageIcon className="h-3 w-3" />封面已生成
+                    <span className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-xs ${
+                      e.cover_source === 'gemini_ready' ? 'bg-indigo-50 text-indigo-700 font-medium' :
+                      e.cover_source === 'gemini_pending' ? 'bg-amber-50 text-amber-700' :
+                      'bg-purple-50 text-purple-700'
+                    }`}>
+                      <ImageIcon className="h-3 w-3" />
+                      {e.cover_source === 'gemini_ready' ? 'Gemini海报已就绪' :
+                       e.cover_source === 'gemini_pending' ? '卡片兜底·排期自动升Gemini' : '封面已生成'}
                     </span>
                   )}
                   {e.delivery_content && <span className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700">含自动发货网盘</span>}
@@ -514,6 +544,8 @@ const PublishCenter: React.FC = () => {
                 options={[['', '原样直通'], ...profiles.map(p => [String(p.id), p.name] as [string, string])]} />
             </div>
             <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+              <label className="block"><span className="field-label">Gemini封面缓冲水位(件)</span>
+                <input type="number" min={0} max={50} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.gemini_cover_buffer ?? 8} onChange={e => patchSched({ gemini_cover_buffer: Number(e.target.value) })} /></label>
               <SelectField label="滞销保鲜" value={s.stale_enabled ? '1' : '0'} onChange={v => patchSched({ stale_enabled: v === '1' })} options={[['0', '关闭'], ['1', '开启']]} />
               <label className="block"><span className="field-label">上架满(天)</span>
                 <input type="number" min={1} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.stale_days} onChange={e => patchSched({ stale_days: Number(e.target.value) })} /></label>

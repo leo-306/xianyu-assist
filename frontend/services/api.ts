@@ -1559,7 +1559,7 @@ export interface PipelineConfig {
   compliance_mode: 'strict' | 'warn' | 'off';
   title_mode: 'raw' | 'template' | 'ai';
   description_mode: 'raw' | 'template' | 'ai';
-  cover_mode: 'provided' | 'template_card' | 'ai_card';
+  cover_mode: 'provided' | 'template_card' | 'ai_card' | 'gemini_raw';
   card_theme?: 'warm_paper' | 'clean_white' | 'dark_tech' | 'sage_note';
   [key: string]: any;
 }
@@ -1592,6 +1592,7 @@ export interface CatalogEntry {
   prepared_title?: string;
   prepared_description?: string;
   has_prepared_cover?: boolean;
+  cover_source?: string;
   prepared_at?: string | null;
   compliance_level: 'GREEN' | 'YELLOW' | 'RED';
   status: 'preparing' | 'ready' | 'published' | 'failed' | 'blocked';
@@ -1608,6 +1609,7 @@ export interface SchedulerAccountConfig {
   window_end: string;
   min_gap_minutes: number;
   profile_id: number | null;
+  gemini_cover_buffer?: number;
   stale_enabled: boolean;
   stale_days: number;
   stale_action: 'downshelf' | 'downshelf_reshelf' | 'reshelf_retitled';
@@ -1634,6 +1636,8 @@ export const saveComplianceWordlist = (data: ComplianceWordlistPayload) =>
   put('/api/open-api/compliance-wordlist', data);
 
 export const getPublishProfiles = (): Promise<{ success: boolean; profiles: PublishProfile[] }> => get('/api/open-api/profiles');
+export const getGeminiBridgeStatus = (): Promise<{ success: boolean; online: boolean; url?: string; message?: string }> =>
+  get('/api/open-api/gemini-bridge/status');
 export const createPublishProfile = (data: { name: string; description?: string; config: PipelineConfig }): Promise<{ success: boolean; id: number }> =>
   post('/api/open-api/profiles', data);
 export const deletePublishProfile = (id: number) => del(`/api/open-api/profiles/${id}`);

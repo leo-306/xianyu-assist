@@ -13,9 +13,15 @@ from pydantic import BaseModel, Field
 
 from app.services import cover_generator
 from app.services.compliance_checker import ComplianceChecker, ComplianceReport
+from app.services.gemini_cover_client import (
+    GeminiBridgeUnavailableError,
+    build_gemini_cover_prompt,
+    generate_gemini_cover,
+)
 
 TITLE_MAX_LEN = 30
 CardThemeLiteral = Literal["warm_paper", "clean_white", "dark_tech", "sage_note"]
+CoverModeLiteral = Literal["provided", "template_card", "ai_card", "gemini_raw"]
 DEFAULT_FOOTER = "电子学习参考资料，拍下后自动发送网盘链接，发出后不支持无理由退换，有疑问欢迎留言咨询。"
 DEFAULT_TITLE_PROMPT = (
     "把下面的原始商品名改写为合规的闲鱼商品标题，不超过30个汉字，突出学习/参考属性，"
@@ -42,7 +48,7 @@ class PrePublishPipelineConfig(BaseModel):
     compliance_mode: Literal["strict", "warn", "off"] = "strict"
     title_mode: Literal["raw", "template", "ai"] = "raw"
     description_mode: Literal["raw", "template", "ai"] = "raw"
-    cover_mode: Literal["provided", "template_card", "ai_card"] = "provided"
+    cover_mode: CoverModeLiteral = "provided"
     ai_provider_override: Optional[AIProviderOverride] = Field(
         default=None, description="可选：覆盖 AI 配置，支持 model_name / base_url / api_key"
     )
@@ -64,6 +70,7 @@ class PipelineResult(BaseModel):
     final_title: str
     final_description: str
     cover_image_bytes: Optional[bytes] = None
+    cover_source: str = ""
     compliance: Dict[str, Any]
     warnings: List[str] = []
 
@@ -71,6 +78,7 @@ class PipelineResult(BaseModel):
 
 
 AiFn = Callable[[str, int], str]
+GeminiCoverFn = Callable[[str], Awaitable[bytes]]
 
 
 def default_ai_fn(cookie_id: str, override: Optional[Any] = None) -> AiFn:
@@ -155,6 +163,25 @@ class DescriptionProcessor:
         return final_desc
 
 
+async def _extract_card_copy(
+    ai_async: Callable[[str], Awaitable[str]], final_title: str, warnings: List[str]
+) -> tuple[Optional[str], List[str]]:
+    sub: Optional[str] = None
+    bullets: List[str] = []
+    try:
+        out = await ai_async(DEFAULT_CARD_PROMPT.replace("{title}", final_title))
+        for line in out.splitlines():
+            m = re.match(r"\s*(副标题|亮点)\s*[:：]\s*(.+)", line)
+            if m:
+                if m.group(1) == "亮点":
+                    bullets.append(m.group(2).strip())
+                elif m.group(1) == "副标题":
+                    sub = m.group(2).strip()
+    except Exception as exc:
+        warnings.append(f"AI 提炼卖点失败，使用默认标签: {exc}")
+    return sub, bullets
+
+
 async def run_pipeline(
     config: PrePublishPipelineConfig,
     title: str,
@@ -163,6 +190,8 @@ async def run_pipeline(
     cookie_id: str = "",
     checker: Optional[ComplianceChecker] = None,
     ai_fn: Optional[AiFn] = None,
+    defer_gemini_cover: bool = False,
+    gemini_fn: Optional[GeminiCoverFn] = None,
 ) -> PipelineResult:
     checker = checker or ComplianceChecker()
     warnings: List[str] = []
@@ -204,31 +233,51 @@ async def run_pipeline(
 
     # 4. 封面图处理
     cover_bytes: Optional[bytes] = None
+    cover_source = "provided" if has_images else ""
     if config.cover_mode == "template_card":
         cover_bytes = await asyncio.to_thread(
             cover_generator.render_card, final_title, None, None, config.card_theme
         )
+        cover_source = "template_card"
     elif config.cover_mode == "ai_card":
-        sub, bullets = None, []
-        try:
-            out = await ai_async(DEFAULT_CARD_PROMPT.replace("{title}", final_title))
-            for line in out.splitlines():
-                m = re.match(r"\s*(副标题|亮点)\s*[:：]\s*(.+)", line)
-                if m:
-                    if m.group(1) == "亮点":
-                        bullets.append(m.group(2).strip())
-                    if m.group(1) == "副标题":
-                        sub = m.group(2).strip()
-        except Exception as exc:  # AI 失败降级为纯标题卡片
-            warnings.append(f"AI 提炼卖点失败，已降级为模板卡片: {exc}")
+        sub, bullets = await _extract_card_copy(ai_async, final_title, warnings)
         cover_bytes = await asyncio.to_thread(
             cover_generator.render_card, final_title, sub, bullets, config.card_theme
         )
+        cover_source = "ai_card"
+    elif config.cover_mode == "gemini_raw":
+        sub, bullets = await _extract_card_copy(ai_async, final_title, warnings)
+        if defer_gemini_cover:
+            # 省额度水位线缓冲：先渲染本地兜底卡片标记为 gemini_pending，排到水位线窗口时再按需调 Gemini
+            cover_bytes = await asyncio.to_thread(
+                cover_generator.render_card, final_title, sub, bullets, config.card_theme
+            )
+            cover_source = "gemini_pending"
+            warnings.append("已达 Gemini 封面缓冲水位线，当前先保存本地卡片兜底，排期临近时自动补生成 Gemini 海报")
+        else:
+            poster_prompt = build_gemini_cover_prompt(final_title, sub, bullets, config.card_theme)
+            gen_fn = gemini_fn or generate_gemini_cover
+            try:
+                cover_bytes = await gen_fn(poster_prompt)
+                cover_source = "gemini_ready"
+            except GeminiBridgeUnavailableError as exc:
+                warnings.append(f"本机 Gemini 生图桥接暂未就绪，已先保存本地卡片并在桥接恢复后自动升级: {exc}")
+                cover_bytes = await asyncio.to_thread(
+                    cover_generator.render_card, final_title, sub, bullets, config.card_theme
+                )
+                cover_source = "gemini_pending"
+            except Exception as exc:
+                warnings.append(f"Gemini 海报生图异常，已自动降级为本地知识卡片封面: {exc}")
+                cover_bytes = await asyncio.to_thread(
+                    cover_generator.render_card, final_title, sub, bullets, config.card_theme
+                )
+                cover_source = "ai_card"
 
     return PipelineResult(
         final_title=final_title,
         final_description=final_desc,
         cover_image_bytes=cover_bytes,
+        cover_source=cover_source,
         compliance=report.to_dict(),
         warnings=warnings,
     )
