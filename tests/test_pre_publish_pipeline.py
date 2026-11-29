@@ -80,3 +80,12 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         d = await DescriptionProcessor(checker).process("简介", t, cfg, no_ai)
         self.assertNotIn("全网最低", t)
         self.assertIn("拍下后自动发送网盘链接", d)
+
+    async def test_optional_append_delivery_card(self):
+        r_off = await run_pipeline(PrePublishPipelineConfig(cover_mode="template_card"), "练字字帖生成工具")
+        self.assertIsNone(r_off.secondary_image_bytes)
+        r_on = await run_pipeline(
+            PrePublishPipelineConfig(cover_mode="template_card", append_delivery_card=True), "练字字帖生成工具"
+        )
+        self.assertIsNotNone(r_on.secondary_image_bytes)
+        self.assertTrue(r_on.secondary_image_bytes.startswith(b"\xff\xd8"))

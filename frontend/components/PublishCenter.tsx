@@ -356,7 +356,7 @@ const PublishCenter: React.FC = () => {
             </div>
           )}
         />
-        <div className="grid gap-3 p-4 md:grid-cols-4 xl:grid-cols-7">
+        <div className="grid gap-3 p-4 md:grid-cols-4 xl:grid-cols-8">
           <SelectField label="发布账号" value={cookieId} onChange={v => { setCookieId(v); void loadCatalog(v); void loadSched(v); }}
             options={accounts.map(a => [a.id, a.nickname || a.remark || a.id] as [string, string])} />
           <SelectField label="命名预设" value={String(profileId ?? '')} onChange={v => applyProfile(v ? Number(v) : null)}
@@ -389,6 +389,8 @@ const PublishCenter: React.FC = () => {
                   ['clean_white', '极简浅灰'],
                   ['dark_tech', '深色极客'],
                 ]} />
+          <SelectField label="第2张发货说明副图" value={pipeline.append_delivery_card ? '1' : '0'} onChange={v => setPipeline({ ...pipeline, append_delivery_card: v === '1' })}
+            options={[['0', '不附加（仅首图）'], ['1', '自动附加说明卡']]} />
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t border-gray-100 px-4 py-3 text-xs text-gray-500">
           {aiUsed ? <span className="text-amber-700">当前方案按需调用 AI（自动生成标题/描述/封面图）</span> : <span className="text-emerald-700">当前方案纯本地执行（零 Token 消耗）</span>}

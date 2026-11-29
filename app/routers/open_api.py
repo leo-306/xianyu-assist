@@ -57,6 +57,7 @@ class PipelineInlineIn(BaseModel):
     title_template: Optional[str] = None
     append_footer_template: Optional[str] = None
     card_theme: Optional[CardThemeLiteral] = None
+    append_delivery_card: Optional[bool] = None
 
 
 class CategoryIn(BaseModel):

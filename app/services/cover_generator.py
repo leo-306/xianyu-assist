@@ -108,3 +108,57 @@ def render_card(
     buf = io.BytesIO()
     img.save(buf, "JPEG", quality=90)
     return buf.getvalue()
+
+
+def render_delivery_card(
+    title: str,
+    bullets: Optional[List[str]] = None,
+    theme: str = "warm_paper",
+) -> bytes:
+    """渲染第 2 张『包含内容与 24h 自动发货流程说明』副图（1200x1200 JPEG），提升详情页停留与想要率。"""
+    colors = CARD_THEMES.get(theme, CARD_THEMES["warm_paper"])
+    img = Image.new("RGB", (SIZE, SIZE), colors["bg"])
+    draw = ImageDraw.Draw(img)
+    margin = 100
+    max_w = SIZE - margin * 2
+
+    tag_font = _load_font(40)
+    draw.rounded_rectangle([margin, margin, margin + 360, margin + 72], radius=16, fill=colors["accent"])
+    draw.text((margin + 28, margin + 12), "资料内容与发货说明", font=tag_font, fill=(255, 255, 255))
+
+    y = margin + 120
+    title_font = _load_font(56)
+    for line in _wrap(draw, title, title_font, max_w)[:2]:
+        draw.text((margin, y), line, font=title_font, fill=colors["fg"])
+        y += 78
+
+    y += 32
+    draw.line([(margin, y), (SIZE - margin, y)], fill=colors["sub"], width=2)
+    y += 44
+
+    sec_font = _load_font(44)
+    body_font = _load_font(40)
+    items = [b for b in (bullets or []) if b][:3] or ["完整整理包（结构清晰可直接参考）", "附基础配置 / 使用说明笔记"]
+    draw.text((margin, y), "一、包含内容", font=sec_font, fill=colors["fg"])
+    y += 68
+    for it in items:
+        draw.text((margin + 16, y), f"✓  {it}", font=body_font, fill=colors["fg"])
+        y += 60
+
+    y += 36
+    draw.text((margin, y), "二、24 小时自动发货流程", font=sec_font, fill=colors["fg"])
+    y += 68
+    steps = [
+        "1. 直接拍下付款（无需等客服在线）",
+        "2. 系统数秒内于闲鱼聊天窗自动发送网盘链接与提取码",
+        "3. 电子数字资料发出后不支持无理由退换，有问题随时留言",
+    ]
+    for st in steps:
+        for line in _wrap(draw, st, body_font, max_w - 20)[:2]:
+            draw.text((margin + 16, y), line, font=body_font, fill=colors["sub"])
+            y += 56
+        y += 8
+
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=90)
+    return buf.getvalue()

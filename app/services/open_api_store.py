@@ -91,14 +91,15 @@ class OpenApiStore:
         defaults = [
             ("预设A-原样直通", "关闭全部AI，原样上架",
              {"compliance_mode": "strict", "title_mode": "raw", "description_mode": "raw", "cover_mode": "provided"}),
-            ("预设B-AI全自动", "AI改写标题/正文并生成知识卡片封面",
-             {"compliance_mode": "strict", "title_mode": "ai", "description_mode": "ai", "cover_mode": "ai_card"}),
+            ("预设B-AI全自动", "AI改写SEO标题/正文并生成知识卡片封面+发货说明副图",
+             {"compliance_mode": "strict", "title_mode": "ai", "description_mode": "ai",
+              "cover_mode": "ai_card", "append_delivery_card": True}),
             ("预设C-模板免Token", "固定模板补全声明+文字封面",
              {"compliance_mode": "strict", "title_mode": "template", "description_mode": "template",
               "cover_mode": "template_card"}),
-            ("预设D-Gemini海报全自动", "真人感书桌/备忘录/留白风 Gemini 封面直出（去科技感·含省额度缓冲池）",
+            ("预设D-Gemini海报全自动", "真人感书桌/备忘录/留白风 Gemini 封面直出 + 发货说明副图（可选）",
              {"compliance_mode": "strict", "title_mode": "ai", "description_mode": "ai",
-              "cover_mode": "gemini_raw", "card_theme": "auto"}),
+              "cover_mode": "gemini_raw", "card_theme": "auto", "append_delivery_card": True}),
         ]
         for name, desc, cfg in defaults:
             if not self.get_profile_by_name(name):

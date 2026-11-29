@@ -35,8 +35,12 @@ CardThemeLiteral = Literal[
 CoverModeLiteral = Literal["provided", "template_card", "ai_card", "gemini_raw"]
 DEFAULT_FOOTER = "电子学习参考资料，拍下后自动发送网盘链接，发出后不支持无理由退换，有疑问欢迎留言咨询。"
 DEFAULT_TITLE_PROMPT = (
-    "把下面的原始商品名改写为自然清爽、去营销味、合规的闲鱼商品标题，不超过26个汉字，"
-    "像个人卖家真实分享的口吻，去掉任何夸大、赚钱、引流、破解类字样，只输出标题本身。\n原始名称：{raw_title}"
+    "你是闲鱼搜索SEO专家。请把下面的原始商品名改写为高搜索匹配、合规自然的闲鱼商品标题（22~28个汉字）：\n"
+    "1. 前15个字必须放真实买家在闲鱼搜索框常搜的高频词（如：校园表白墙、跑腿小程序、字帖生成器、短视频运营课、网页源码、微信小程序源码、PHP网站源码等）；\n"
+    "2. 坚决删掉无意义的生僻自造品牌代号（如彩纸屋、V2等），也不要在末尾生硬堆砌“学习参考资料”六个字；\n"
+    "3. 末尾自然带上买家关心的交付或场景热词（如：完整前后端 / 附部署说明 / 计算机毕设练手 / 实操教程）；\n"
+    "4. 严禁出现赚钱、暴利、破解、外挂、引流等违规词。只输出一行标题本身，不要引号。\n"
+    "原始名称：{raw_title}"
 )
 DEFAULT_DESC_PROMPT = (
     "为《{title}》写一段像真人个人卖家随手写的闲鱼商品说明（90字内，自然朴实、不堆砌生硬科技黑话），"
@@ -71,6 +75,9 @@ class PrePublishPipelineConfig(BaseModel):
     title_template: str = Field(default="{clean_name} 学习参考资料", description="template 标题模板")
     append_footer_template: Optional[str] = None
     card_theme: CardThemeLiteral = "warm_paper"
+    append_delivery_card: bool = Field(
+        default=False, description="可选开关：是否在首图后自动附带第 2 张『包含内容与24h自动发货说明』副图"
+    )
 
 
 class ComplianceRejectedError(Exception):
@@ -84,6 +91,7 @@ class PipelineResult(BaseModel):
     final_title: str
     final_description: str
     cover_image_bytes: Optional[bytes] = None
+    secondary_image_bytes: Optional[bytes] = None
     cover_source: str = ""
     compliance: Dict[str, Any]
     warnings: List[str] = []
@@ -245,8 +253,10 @@ async def run_pipeline(
     elif report.risk_level == "YELLOW" and config.compliance_mode == "strict":
         warnings.append("包含黄线敏感词（建议开启 template 或 ai 模式自动脱敏）: " + ", ".join(report.yellow_hits))
 
-    # 4. 封面图处理
+    # 4. 封面图与可选副图处理
     cover_bytes: Optional[bytes] = None
+    secondary_bytes: Optional[bytes] = None
+    bullets_for_sec: List[str] = []
     cover_source = "provided" if has_images else ""
     if config.cover_mode == "template_card":
         cover_bytes = await asyncio.to_thread(
@@ -255,12 +265,14 @@ async def run_pipeline(
         cover_source = "template_card"
     elif config.cover_mode == "ai_card":
         sub, bullets = await _extract_card_copy(ai_async, final_title, warnings)
+        bullets_for_sec = bullets
         cover_bytes = await asyncio.to_thread(
             cover_generator.render_card, final_title, sub, bullets, config.card_theme
         )
         cover_source = "ai_card"
     elif config.cover_mode == "gemini_raw":
         sub, bullets = await _extract_card_copy(ai_async, final_title, warnings)
+        bullets_for_sec = bullets
         if defer_gemini_cover:
             # 省额度水位线缓冲：先渲染本地兜底卡片标记为 gemini_pending，排到水位线窗口时再按需调 Gemini
             cover_bytes = await asyncio.to_thread(
@@ -289,10 +301,16 @@ async def run_pipeline(
                 )
                 cover_source = "ai_card"
 
+    if config.append_delivery_card:
+        secondary_bytes = await asyncio.to_thread(
+            cover_generator.render_delivery_card, final_title, bullets_for_sec or None, config.card_theme
+        )
+
     return PipelineResult(
         final_title=final_title,
         final_description=final_desc,
         cover_image_bytes=cover_bytes,
+        secondary_image_bytes=secondary_bytes,
         cover_source=cover_source,
         compliance=report.to_dict(),
         warnings=warnings,

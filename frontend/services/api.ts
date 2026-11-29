@@ -1564,6 +1564,7 @@ export interface PipelineConfig {
   title_prompt_template?: string | null;
   description_prompt_template?: string | null;
   cover_prompt_template?: string | null;
+  append_delivery_card?: boolean;
   [key: string]: any;
 }
 

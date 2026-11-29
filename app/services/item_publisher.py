@@ -161,6 +161,8 @@ async def create_item(
         uploaded.append(await lifecycle.upload_item_image(cookie_id, res.cover_image_bytes))
     for src in images_src:
         uploaded.append(await lifecycle.upload_item_image(cookie_id, src))
+    if res.secondary_image_bytes:
+        uploaded.append(await lifecycle.upload_item_image(cookie_id, res.secondary_image_bytes))
     if not uploaded:
         raise ValidationFailure("未提供图片：请传 images，或将 cover_mode 设为 template_card/ai_card/gemini_raw")
 
@@ -329,12 +331,24 @@ async def publish_prepared_catalog_entry(
             images.append(cover_path)
         if entry.get("image_url"):
             images.append(entry["image_url"])
+        append_sec = False
+        theme = "warm_paper"
+        try:
+            orig_cfg = resolve_pipeline_config(
+                store, entry.get("profile_id") or fallback_profile_id, entry.get("pipeline")
+            )
+            append_sec = bool(orig_cfg.append_delivery_card)
+            theme = orig_cfg.card_theme
+        except Exception:
+            pass
         # 若既无本地预制封面也无外部原图，则自动补渲染一张模板卡片兜底
         inline_pipe: Dict[str, Any] = {
             "compliance_mode": "strict",
             "title_mode": "raw",
             "description_mode": "raw",
             "cover_mode": "provided" if images else "template_card",
+            "card_theme": theme,
+            "append_delivery_card": append_sec,
         }
         req = {
             "cookie_id": entry["cookie_id"],
