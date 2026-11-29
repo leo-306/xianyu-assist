@@ -369,7 +369,7 @@ class XianyuItemLifecycleService:
                 async with ImageUploader(cookies_str) as up:
                     url = await up.upload_image(tmp)
                 if not url:
-                    raise UpstreamError("图片上传失败（Cookie 可能已失效）")
+                    raise AccountOfflineError("图片上传失败：闲鱼账号 Cookie 已失效，请在账号管理重新扫码登录")
                 return url
 
             try:

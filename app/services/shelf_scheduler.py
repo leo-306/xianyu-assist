@@ -20,8 +20,13 @@ from typing import Any, Dict, List, Optional
 from loguru import logger
 
 from app.services.compliance_checker import ComplianceChecker
-from app.services.item_lifecycle import LifecycleError, RiskBlockedError, XianyuItemLifecycleService
-from app.services.item_publisher import publish_prepared_catalog_entry, resolve_pipeline_config
+from app.services.item_lifecycle import (
+    AccountOfflineError,
+    LifecycleError,
+    RiskBlockedError,
+    XianyuItemLifecycleService,
+)
+from app.services.item_publisher import pregenerate_catalog_entry, publish_prepared_catalog_entry, resolve_pipeline_config
 from app.services.open_api_store import OpenApiStore
 
 SETTING_KEY = "shelf_scheduler_config"
@@ -118,7 +123,8 @@ class ShelfScheduler:
             # 下次发布附加 0~600 秒随机抖动，避免固定间隔机械感
             self._next_jitter_sec[cookie_id] = random.uniform(0, 600)
             return {"catalog_id": e["id"], "item_id": out["item_id"]}
-        except RiskBlockedError:
+        except (RiskBlockedError, AccountOfflineError):
+            # 风控冷却或账号 Cookie 离线时，保留条目为 ready，绝不批量污染池中待发商品
             raise
         except Exception as exc:
             # 合规拦截/参数错误不再重试，避免死循环；标记 failed 等待人工处理
@@ -200,13 +206,31 @@ class ShelfScheduler:
                     report[f"{cookie_id}:stale"] = await self.sweep_stale(cookie_id, cfg)
             except RiskBlockedError as exc:
                 report[cookie_id] = {"paused_by_risk": str(exc)}
+            except AccountOfflineError as exc:
+                logger.warning(f"调度器暂停发布（账号 {cookie_id} Cookie 需重新登录，待发池保持 ready）: {exc}")
+                report[cookie_id] = {"paused_by_offline": str(exc)}
             except Exception as exc:
                 logger.error(f"调度器处理账号 {cookie_id} 异常: {exc}")
         self.last_run = {"at": datetime.now().isoformat(timespec="seconds"), "report": report}
         return report
 
+    async def resume_unfinished_preparations(self) -> None:
+        """容器启动或重启后，自动续跑上次未完成的 preparing 条目。"""
+        pending = self.store.list_catalog(status="preparing", limit=500)
+        if not pending:
+            return
+        logger.info(f"检测到 {len(pending)} 条未完成预生成的入池商品，后台自动续跑生成...")
+        for idx, item in enumerate(pending):
+            try:
+                await pregenerate_catalog_entry(self.store, self.db, item["id"])
+            except Exception as exc:
+                logger.warning(f"续跑预生成 #{item['id']} 失败: {exc}")
+            if idx < len(pending) - 1:
+                await asyncio.sleep(0.8)
+
     async def run_forever(self, interval: int = 120) -> None:
         logger.info("铺货调度器已启动")
+        asyncio.get_running_loop().create_task(self.resume_unfinished_preparations())
         while True:
             try:
                 await self.tick()
