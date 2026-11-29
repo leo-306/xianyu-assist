@@ -363,10 +363,23 @@ const PublishCenter: React.FC = () => {
               ['provided', '使用原图'],
               ['template_card', '自动知识卡片'],
               ['ai_card', 'AI 提炼卡片'],
-              ['gemini_raw', 'Gemini Plus 1:1海报直出'],
+              ['gemini_raw', 'Gemini 真人感/手账封面'],
             ]} />
-          <SelectField label="卡片/海报风格" value={pipeline.card_theme || 'warm_paper'} onChange={v => setPipeline({ ...pipeline, card_theme: v as any })}
-            options={[['warm_paper', '米白书卷'], ['clean_white', '极简浅灰'], ['dark_tech', '深色极客'], ['sage_note', '清透豆绿']]} />
+          <SelectField label="封面视觉风格" value={pipeline.card_theme || (pipeline.cover_mode === 'gemini_raw' ? 'auto' : 'warm_paper')} onChange={v => setPipeline({ ...pipeline, card_theme: v as any })}
+            options={pipeline.cover_mode === 'gemini_raw'
+              ? [
+                  ['auto', '智能自然混排（防模板号）'],
+                  ['desk_shot', '自然光书桌iPad实拍（推荐）'],
+                  ['memo_note', '小红书荧光笔备忘录'],
+                  ['minimal_zine', '日系大留白纸感杂志'],
+                  ['folder_pack', '清爽文件收纳卡'],
+                ]
+              : [
+                  ['warm_paper', '米白书卷'],
+                  ['sage_note', '清透豆绿'],
+                  ['clean_white', '极简浅灰'],
+                  ['dark_tech', '深色极客'],
+                ]} />
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t border-gray-100 px-4 py-3 text-xs text-gray-500">
           {aiUsed ? <span className="text-amber-700">当前方案按需调用 AI（自动生成标题/描述/封面图）</span> : <span className="text-emerald-700">当前方案纯本地执行（零 Token 消耗）</span>}

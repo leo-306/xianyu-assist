@@ -96,9 +96,9 @@ class OpenApiStore:
             ("预设C-模板免Token", "固定模板补全声明+文字封面",
              {"compliance_mode": "strict", "title_mode": "template", "description_mode": "template",
               "cover_mode": "template_card"}),
-            ("预设D-Gemini海报全自动", "AI改写标题/正文 + Gemini Plus 1:1海报直出（含省额度缓冲池）",
+            ("预设D-Gemini海报全自动", "真人感书桌/备忘录/留白风 Gemini 封面直出（去科技感·含省额度缓冲池）",
              {"compliance_mode": "strict", "title_mode": "ai", "description_mode": "ai",
-              "cover_mode": "gemini_raw", "card_theme": "warm_paper"}),
+              "cover_mode": "gemini_raw", "card_theme": "auto"}),
         ]
         for name, desc, cfg in defaults:
             if not self.get_profile_by_name(name):

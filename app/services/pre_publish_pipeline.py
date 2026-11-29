@@ -20,21 +20,31 @@ from app.services.gemini_cover_client import (
 )
 
 TITLE_MAX_LEN = 30
-CardThemeLiteral = Literal["warm_paper", "clean_white", "dark_tech", "sage_note"]
+CardThemeLiteral = Literal[
+    "auto",
+    "desk_shot",
+    "memo_note",
+    "minimal_zine",
+    "folder_pack",
+    "warm_paper",
+    "clean_white",
+    "dark_tech",
+    "sage_note",
+]
 CoverModeLiteral = Literal["provided", "template_card", "ai_card", "gemini_raw"]
 DEFAULT_FOOTER = "电子学习参考资料，拍下后自动发送网盘链接，发出后不支持无理由退换，有疑问欢迎留言咨询。"
 DEFAULT_TITLE_PROMPT = (
-    "把下面的原始商品名改写为合规的闲鱼商品标题，不超过30个汉字，突出学习/参考属性，"
-    "去掉任何夸大、赚钱、引流、破解类字样，只输出标题本身。\n原始名称：{raw_title}"
+    "把下面的原始商品名改写为自然清爽、去营销味、合规的闲鱼商品标题，不超过26个汉字，"
+    "像个人卖家真实分享的口吻，去掉任何夸大、赚钱、引流、破解类字样，只输出标题本身。\n原始名称：{raw_title}"
 )
 DEFAULT_DESC_PROMPT = (
-    "为标题为《{title}》的电子学习参考资料写一段自然口吻的闲鱼商品详情（120字内），"
+    "为《{title}》写一段像真人个人卖家随手写的闲鱼商品说明（90字内，自然朴实、不堆砌生硬科技黑话），"
     "不要夸大、不要承诺收益、不要出现联系方式，结尾加一句：拍下自动发送网盘链接，"
     "电子资料发出后不支持无理由退换。补充信息：{extra}\n只输出正文。"
 )
 DEFAULT_CARD_PROMPT = (
-    "为电子学习资料《{title}》提炼一个不超过16字的副标题和3条核心亮点（每条不超过14字）。"
-    "严格按格式输出，每行一项：\n副标题：xxx\n亮点：xxx\n亮点：xxx\n亮点：xxx"
+    "为资料《{title}》提炼1句不超过9字的极简短标签和2条实在内容清单（每条不超过9字，大白话、去科技感、不喊口号）。"
+    "严格按格式输出，每行一项：\n副标题：xxx\n亮点：xxx\n亮点：xxx"
 )
 
 

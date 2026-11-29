@@ -1,15 +1,17 @@
 """Gemini Plus 网页端封面生图桥接客户端（基于本机 auto-chat 服务）。
 
-设计要点：
-1. 默认连接 ``AUTO_CHAT_URL``（容器内默认 ``http://host.docker.internal:17321``，宿主机回退 ``http://127.0.0.1:17321``）。
-2. 自动附带闲鱼合规负面约束（禁平台 Logo、禁“终身更新/包搭建/包教会”等易发纠纷字样，避免样机内微小乱码）。
-3. 省额度恢复机制：当 Gemini 已生成图片但浏览器下载偶发超时（``Timed out waiting for the download``）且已有
-   ``conversationUrl`` 时，优先调用 ``POST /jobs/{id}/reload`` 原会话重抓成图，不额外消耗一次生图额度。
+设计哲学（针对闲鱼 & 小红书真实用户审美，彻底去科技风、去电商牛皮癣冗余）：
+1. 做减法：砍掉“主标题+副标题+复杂UI样机+3个底部胶囊”的四层堆砌商业套版结构，单图最多保留「1句短标题 + 1~2个极简重点」，留白 ≥ 55%。
+2. 去广告感/真人感：提供 4 种小红书与闲鱼高信任度原生视觉流派（自然光书桌实拍 `desk_shot`、备忘录荧光笔手账 `memo_note`、
+   大留白纸感杂志 `minimal_zine`、清爽文件收纳卡 `folder_pack`），并支持 `auto` 按商品特征自然混排，避免店铺主页像脚本号。
+3. 省额度恢复机制：当 Gemini 已出图但浏览器下载偶发超时且已有 ``conversationUrl`` 时，优先调用 ``POST /jobs/{id}/reload``
+   原会话免额度重抓成图。
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import os
 import posixpath
 import re
@@ -25,14 +27,15 @@ DEFAULT_AUTO_CHAT_URLS = (
     "http://127.0.0.1:17321",
 )
 
-THEME_STYLES: Dict[str, str] = {
-    "warm_paper": "温暖米白细微纸纹背景，搭配柔和珊瑚橙与暖棕点缀，现代杂志编辑感",
-    "clean_white": "极简纯净浅云灰渐变背景，搭配科技皇家蓝点缀，清爽现代数码风",
-    "dark_tech": "深邃暗夜极客蓝黑背景，搭配柔和青翠霓虹微光玻璃拟态卡片，高级开发者质感",
-    "sage_note": "清透鼠尾草豆绿淡雅背景，搭配森林深绿与奶油白卡片，温和治愈知识笔记风",
-}
+AUTO_ROTATION_STYLES = ("desk_shot", "memo_note", "minimal_zine", "folder_pack")
 
-DEFAULT_BADGES = ["结构清晰", "附说明文档", "拍下自动秒发"]
+# 兼容旧版 card_theme 枚举值，将其映射到去科技感的新生图流派
+LEGACY_STYLE_MAP: Dict[str, str] = {
+    "warm_paper": "desk_shot",
+    "sage_note": "memo_note",
+    "clean_white": "minimal_zine",
+    "dark_tech": "folder_pack",
+}
 
 
 class GeminiCoverError(RuntimeError):
@@ -43,41 +46,107 @@ class GeminiBridgeUnavailableError(GeminiCoverError):
     """本机 auto-chat 服务未启动或不可达。"""
 
 
-def _clean_poster_title(title: str, max_len: int = 20) -> str:
-    clean = re.sub(r"\s+", " ", (title or "").strip())
-    if len(clean) <= max_len:
-        return clean
-    # 去掉常见冗余尾缀以让海报主标题更凝练醒目
-    for suffix in ("学习参考资料", "学习参考工程", "学习参考", "参考资料", "整理合集"):
-        if clean.endswith(suffix) and len(clean) - len(suffix) >= 6:
+def _clean_poster_title(title: str, max_len: int = 13) -> str:
+    """将冗长生硬的商品名提炼成 6~13 字清爽短标题，去掉理工味与营销前缀。"""
+    clean = (title or "").strip()
+    clean = re.sub(r"^[\[【（(][^\]】）)]{1,10}[\]】）)]\s*", "", clean)
+    clean = re.sub(r"^(全网最新|202\d最新|独立版|开源版|全新UI|最新)\s*", "", clean)
+    for suffix in (
+        "源码学习参考资料",
+        "源码学习参考工程",
+        "源码学习参考",
+        "学习参考资料",
+        "学习参考工程",
+        "学习参考",
+        "参考资料",
+        "整理合集",
+    ):
+        if clean.endswith(suffix) and len(clean) - len(suffix) >= 4:
             clean = clean[: -len(suffix)].strip()
             break
-    return clean[:max_len]
+    clean = re.sub(r"\s+", " ", clean).strip(" -_·|/")
+    if len(clean) <= max_len:
+        return clean
+    return clean[:max_len].rstrip()
+
+
+def _highlight_keyword(headline: str) -> str:
+    """挑选标题前部核心词用于荧光笔涂抹提示。"""
+    m = re.match(r"^([A-Za-z0-9]{3,12}|[\u4e00-\u9fa5]{2,5})", headline)
+    return m.group(1) if m else headline[:4]
+
+
+def resolve_poster_style(theme: str, title: str) -> str:
+    style = (theme or "auto").strip()
+    if style == "auto":
+        # 课程/运营/训练营优先备忘录或留白杂志；源码/工具优先书桌实拍或收纳卡，并结合哈希自然混排
+        digest = int(hashlib.md5(title.encode("utf-8")).hexdigest()[:8], 16)
+        if any(k in title for k in ("课", "运营", "训练营", "实战", "攻略", "剪辑", "写作")):
+            return ("memo_note", "minimal_zine", "desk_shot")[digest % 3]
+        return AUTO_ROTATION_STYLES[digest % len(AUTO_ROTATION_STYLES)]
+    return LEGACY_STYLE_MAP.get(style, style if style in AUTO_ROTATION_STYLES else "desk_shot")
 
 
 def build_gemini_cover_prompt(
     title: str,
     subtitle: Optional[str] = None,
     bullets: Optional[List[str]] = None,
-    theme: str = "warm_paper",
+    theme: str = "auto",
 ) -> str:
-    """构造闲鱼 1:1 正方形虚拟资料海报生图提示词。"""
+    """构造去科技感、克制不冗余的小红书/闲鱼高转化 1:1 封面生图提示词。"""
     headline = _clean_poster_title(title)
-    sub = (subtitle or "全栈开发 · 学习参考资料").strip()[:22]
-    raw_badges = [b.strip()[:10] for b in (bullets or []) if b and b.strip()]
-    badges = (raw_badges + DEFAULT_BADGES)[:3]
-    style_desc = THEME_STYLES.get(theme, THEME_STYLES["warm_paper"])
-    badges_str = "」「".join(badges)
+    kw = _highlight_keyword(headline)
+    clean_bullets = [re.sub(r"\s+", "", b)[:10] for b in (bullets or []) if b and b.strip()]
+    short_tag = (subtitle or (clean_bullets[0] if clean_bullets else "完整资料 · 附说明")).strip()[:11]
+    item_a = clean_bullets[0] if len(clean_bullets) >= 1 else "完整工程文件整理"
+    item_b = clean_bullets[1] if len(clean_bullets) >= 2 else "附清晰配置说明笔记"
 
+    style = resolve_poster_style(theme, title)
+    safety_tail = (
+        "严格减法约束：禁止出现任何科技发光线条、3D悬浮几何球或赛博背景；禁止在底部堆砌胶囊按钮；"
+        "禁止出现闲鱼Logo或任何平台水印；禁止出现“终身更新/包搭建/包教会”字样；"
+        "除上述指定中文外不要出现任何多余英文或微小乱码，所有中文笔画100%端正清晰。"
+    )
+
+    if style == "memo_note":
+        return (
+            "请直接生成一张 1:1 正方形小红书原生态备忘录手账风图片（桌面平铺一张温暖细腻的米白活页备忘便签纸，四周微露浅原木桌面边缘，纸面60%以上大面积干净留白，"
+            "松弛自然，完全去科技感、去商业海报广告感）："
+            f"纸面左上方至中部采用清爽左对齐排版，第一行用大号粗黑体中文清晰写主标题：「{headline}」"
+            f"（其中「{kw}」带有柔和鹅黄色或蜜桃粉荧光笔手涂高亮底色）；"
+            f"标题下方留出舒适空白后，仅用端正中号黑体列两行极简清单：「✓ {item_a}」、「✓ {item_b}」；"
+            "右下角留白处仅点缀一枚小巧克制的扁平手绘小贴纸图标。"
+            + safety_tail
+        )
+
+    if style == "minimal_zine":
+        return (
+            "请直接生成一张 1:1 正方形日系极简纸感杂志封面图片（温润柔和的燕麦奶白艺术棉纸肌理，全图70%以上纯净呼吸感留白，"
+            "极度克制高级，完全去科技感与电商感）："
+            f"画面偏上方用干净端正的现代粗黑体中文排印一行短标题：「{headline}」，"
+            f"标题下方仅配一枚极小巧的浅豆绿圆角细线短注：「{short_tag}」；"
+            "画面正中央仅放置一个与主题呼应的小巧温暖扁平微物插画焦点（周围大面积空白，不画复杂界面框，不写任何小字）。"
+            + safety_tail
+        )
+
+    if style == "folder_pack":
+        return (
+            "请直接生成一张 1:1 正方形极简桌面文件收纳卡片图片（柔和浅暖灰桌面背景，清透自然光，不搞任何科技风特效）："
+            "画面中央是一张干净圆角纯白卡片，留白充足，"
+            f"卡片顶部左对齐用醒目粗黑体中文写标题：「{headline}」；"
+            "卡片中部横向整齐排列两个温暖琥珀黄极简文件夹图标（图标内不写字），"
+            f"两个文件夹正下方分别配简短端正中文：「{item_a[:6]}」、「{item_b[:6]}」。"
+            + safety_tail
+        )
+
+    # 默认 desk_shot：自然窗光书桌 iPad 实拍风（闲鱼/小红书真人信任感最高）
     return (
-        f"请直接生成一张 1:1 正方形电商虚拟资料主图海报（高审美现代极简设计感，{style_desc}）：\n"
-        f"1. 画面顶部居中用端正醒目的现代粗黑体中文大字写主标题：「{headline}」\n"
-        f"2. 主标题正下方一行精致副标题：「{sub}」\n"
-        "3. 画面中部展示与该主题高度契合的精致立体现代应用窗口样机或模块化工程示意图"
-        "（样机内部使用清爽的极简色块、图标与几何骨架线条示意，不要在样机小卡片内部写微小文字，避免微字变形或乱码）\n"
-        f"4. 画面底部横向整齐排列三个圆角胶囊标签：「{badges_str}」\n"
-        "5. 严格约束：绝对不要出现闲鱼 Logo 或任何平台水印图标，绝对不要出现“终身更新/包搭建/包教会/包售后”"
-        "等承诺字样，留白舒展，所有大字标题与胶囊标签中文笔画必须 100% 准确清晰。"
+        "请直接生成一张真实生活感桌面随手拍摄影图片，1:1正方形构图，柔和午后自然窗光洒在浅原木书桌上，"
+        "清透低饱和胶片日常色调，浅景深真实相机质感（像学长或独立创作者在自己书桌实拍，绝不像商业海报或AI科技图）："
+        "画面中央摆放一台干净的无边框iPad平板电脑，旁边自然放一支白色触控笔，桌角仅露出一小角冰美式玻璃杯，其余桌面干净留白。"
+        f"iPad屏幕上是极简温暖的奶白色页面，屏幕正中用醒目端正的粗黑体中文大字清晰写着：「{headline}」，"
+        f"标题正下方仅配一行带柔和鹅黄色荧光笔底色高亮的短注：「{short_tag}」，屏幕其余区域大面积留白不放杂乱小字。"
+        + safety_tail
     )
 
 
@@ -141,7 +210,8 @@ async def generate_gemini_cover(
 
     req_timeout = aiohttp.ClientTimeout(total=30)
     deadline = time.monotonic() + timeout_sec
-    retried = False
+    reload_attempted = False
+    retry_attempted = False
 
     async with aiohttp.ClientSession(timeout=req_timeout) as session:
         try:
@@ -179,18 +249,27 @@ async def generate_gemini_cover(
                         raise GeminiCoverError("读取到的 Gemini 成图字节为空")
                     return data
 
-                if status == "failed_retryable" and not retried:
-                    retried = True
-                    if _should_reload_only(job):
-                        logger.info(f"Gemini 任务 {job_id} 已出图但下载超时，执行免额度 reload 重抓...")
-                        await session.post(f"{resolved_base}/jobs/{job_id}/reload", json={})
-                    else:
-                        logger.info(f"Gemini 任务 {job_id} 可重试异常 ({job.get('errorMessage')})，自动重试 1 次...")
-                        await session.post(f"{resolved_base}/jobs/{job_id}/retry", json={})
-                    await session.post(
-                        f"{resolved_base}/dispatch", json={"platform": "gemini", "jobId": job_id}
-                    )
-                    continue
+                if status == "failed_retryable":
+                    if _should_reload_only(job) and not reload_attempted:
+                        reload_attempted = True
+                        logger.info(f"Gemini 任务 {job_id} 已出图但下载超时，等待标签页收尾后免额度 reload 重抓...")
+                        await asyncio.sleep(3.5)
+                        r_rel = await session.post(f"{resolved_base}/jobs/{job_id}/reload", json={})
+                        if r_rel.status < 400:
+                            await session.post(
+                                f"{resolved_base}/dispatch", json={"platform": "gemini", "jobId": job_id}
+                            )
+                            continue
+                    if not retry_attempted:
+                        retry_attempted = True
+                        logger.info(f"Gemini 任务 {job_id} 可重试异常 ({job.get('errorMessage')})，等待收尾后自动重试 1 次...")
+                        await asyncio.sleep(3.5)
+                        r_ret = await session.post(f"{resolved_base}/jobs/{job_id}/retry", json={})
+                        if r_ret.status < 400:
+                            await session.post(
+                                f"{resolved_base}/dispatch", json={"platform": "gemini", "jobId": job_id}
+                            )
+                            continue
 
                 if status in ("failed_retryable", "failed_terminal", "blocked_manual", "cancelled"):
                     raise GeminiCoverError(

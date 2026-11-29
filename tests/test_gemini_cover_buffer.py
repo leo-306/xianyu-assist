@@ -57,17 +57,27 @@ class _FakeLifecycle:
 
 class GeminiCoverAndBufferTests(unittest.IsolatedAsyncioTestCase):
     def test_prompt_has_title_and_safety_constraints(self):
-        p = build_gemini_cover_prompt(
+        p_desk = build_gemini_cover_prompt(
             "LoveCards表白墙源码学习参考资料",
-            "Web全栈 · 学习工程",
-            ["结构清晰", "附部署说明"],
-            theme="warm_paper",
+            "完整源码 · 附说明",
+            ["前后端完整文件", "附部署说明"],
+            theme="desk_shot",
         )
-        self.assertIn("LoveCards表白墙源码", p)
-        self.assertIn("Web全栈 · 学习工程", p)
-        self.assertIn("不要出现闲鱼 Logo", p)
-        self.assertIn("终身更新", p)
-        self.assertIn("不要在样机小卡片内部写微小文字", p)
+        self.assertIn("LoveCards表白墙", p_desk)
+        self.assertIn("完整源码 · 附说明", p_desk)
+        self.assertIn("禁止出现闲鱼Logo", p_desk)
+        self.assertIn("禁止在底部堆砌胶囊按钮", p_desk)
+        self.assertIn("终身更新", p_desk)
+
+        p_memo = build_gemini_cover_prompt(
+            "【抖音赚钱】短视频运营实战训练营",
+            None,
+            ["26节实操视频", "起号全流程"],
+            theme="memo_note",
+        )
+        self.assertIn("备忘录", p_memo)
+        self.assertIn("✓ 26节实操视频", p_memo)
+        self.assertNotIn("【抖音赚钱】", p_memo)
 
     def test_reload_only_detection_saves_quota(self):
         self.assertTrue(
