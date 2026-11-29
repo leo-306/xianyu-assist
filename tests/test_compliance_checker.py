@@ -31,6 +31,15 @@ class ComplianceCheckerTests(unittest.TestCase):
         self.assertEqual(self.c.check("外 挂 工具").risk_level, "RED")
         self.assertEqual(self.c.check("拍下加微信领取").risk_level, "RED")
 
+    def test_ascii_word_boundary_avoids_false_positive_and_catches_cjk_mixed(self):
+        # AIContentSummary 包含子串 ico，但不应误判为 ICO 涉币词
+        self.assertEqual(self.c.check("Typecho文章AI自动生成摘要插件-AIContentSummary").risk_level, "GREEN")
+        # 中英混排的真实涉币与私服服务端词应被精准拦截
+        self.assertEqual(self.c.check("虚拟币ico众筹系统").risk_level, "RED")
+        self.assertEqual(self.c.check("小游戏撸USDT教程").risk_level, "RED")
+        self.assertEqual(self.c.check("三国演义单机版一键端服务端").risk_level, "RED")
+        self.assertEqual(self.c.check("最新彩虹易支付系统源码").risk_level, "RED")
+
     def test_custom_wordlist_roundtrip(self):
         class StubDB:
             def __init__(self):

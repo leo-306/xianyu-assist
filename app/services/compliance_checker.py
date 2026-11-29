@@ -1,10 +1,10 @@
 """红黄绿三级违禁词合规检测器（PIPE-1）。
 
-- RED：涉币/外挂/私服/盗版/站外导流等，``strict`` 模式直接拦截。
-- YELLOW：网赚/暴利/破解等夸大敏感词，告警并可被替换词典脱敏。
+- RED：涉币/外挂/私服服务端/灰黑产支付/盗版影视采集/擦边引流等，``strict`` 模式直接拦截。
+- YELLOW：网赚/暴利/破解等夸大敏感词，告警并可被替换词典或 AI 脱敏改写。
 - GREEN：放行。
 
-词库可通过 ``system_settings.compliance_wordlist``（JSON）增删：
+词库可通过 ``global_config.yml`` 的 ``COMPLIANCE`` 段或 ``system_settings.compliance_wordlist``（JSON）增删：
 ``{"red": [...], "yellow": [...], "replacements": {"词": "安全词"}}``
 """
 
@@ -18,21 +18,36 @@ from typing import Dict, List, Optional
 COMPLIANCE_MODES = ("strict", "warn", "off")
 
 DEFAULT_RED = [
-    "虚拟货币", "比特币", "以太坊", "USDT", "泰达币", "区块链", "ICO", "矿机", "挖矿", "炒币",
-    "外挂", "修改器", "辅助器", "私服", "GM后台", "代挂", "脚本代刷", "爬虫黑产",
-    "盗版", "破解版", "影视资源", "网盘影视", "赌博", "博彩", "刷单", "银行卡", "身份证出售",
+    # 涉币 / 区块链 / 资金盘
+    "虚拟货币", "虚拟币", "比特币", "以太坊", "USDT", "泰达币", "区块链", "ICO", "矿机", "挖矿", "炒币",
+    "公链", "盗U", "撸U", "微盘", "哈希竞猜", "OTC", "承兑", "币币交易",
+    # 外挂 / 游戏私服架设端（实名闲鱼号重灾区）
+    "外挂", "修改器", "辅助器", "私服", "GM后台", "GM授权", "代挂", "脚本代刷", "爬虫黑产",
+    "一键端", "手工端", "Linux服务端", "Win服务端", "半手工服务端", "商业端", "传奇手游", "战神引擎", "白猪",
+    # 灰黑产支付 / 裂变 / 赌博刷单
+    "易支付", "免签支付", "第四方支付", "发卡网", "自助发卡", "跑分", "强制分享", "红包裂变",
+    "赌博", "博彩", "刷单", "抢单", "银行卡", "身份证出售",
+    # 盗版影视采集 / 商业破解安装包 / 擦边灰产
+    "盗版", "破解版", "影视资源", "网盘影视", "苹果cms", "绿豆影视", "影视源码", "影视APP", "在线采集",
+    "Adobe全家桶", "全家桶安装包", "撸门票", "撸包", "撸货", "花屏", "卡屏", "防非实时", "无人直播播剧",
+    "盲盒交友", "男粉变现", "算命测算",
+    # 站外导流
     "加微信", "加微", "加V", "加vx", "加QQ", "微信号", "vx:", "wx:", "二维码引流",
 ]
 DEFAULT_YELLOW = [
     "网赚", "日入", "月入", "暴利", "无脑", "揭秘", "免授权", "破解", "躺赚", "副业赚钱",
     "稳赚", "日赚", "月赚", "零成本", "快速致富", "最低价", "全网最低", "绝对", "100%",
+    "睡后收入", "喂饭级", "保姆级", "搞钱", "掘金", "月入过万", "月入十万",
 ]
 DEFAULT_REPLACEMENTS: Dict[str, str] = {
     "网赚": "学习", "日入": "", "月入": "", "暴利": "", "无脑": "简单", "揭秘": "解析",
     "免授权": "", "破解": "研究", "躺赚": "", "副业赚钱": "技能学习", "稳赚": "", "日赚": "",
     "月赚": "", "零成本": "低成本", "快速致富": "", "最低价": "优惠", "全网最低": "优惠",
-    "绝对": "", "100%": "",
+    "绝对": "", "100%": "", "睡后收入": "", "喂饭级": "详尽", "保姆级": "入门",
+    "搞钱": "实操", "掘金": "实战", "月入过万": "", "月入十万": "",
 }
+
+_PURE_ASCII_RE = re.compile(r"^[A-Za-z0-9:._+-]+$")
 
 
 @dataclass
@@ -149,19 +164,34 @@ class ComplianceChecker:
     def _norm(text: str) -> str:
         return re.sub(r"\s+", "", (text or "")).lower()
 
+    @classmethod
+    def _matches_word(cls, word: str, raw_joined: str, norm_blob: str) -> bool:
+        w = (word or "").strip()
+        if not w:
+            return False
+        # 纯英文/数字短词（如 ICO、USDT、OTC）使用 ASCII 词边界匹配，避免误伤 AIContentSummary 等正常英文单词，
+        # 同时依然能精准命中「虚拟币ico众筹」「撸USDT」等中英混排文本。
+        if _PURE_ASCII_RE.match(w):
+            left = r"(?<![A-Za-z0-9])" if w[0].isalnum() else ""
+            right = r"(?![A-Za-z0-9])" if w[-1].isalnum() else ""
+            return bool(re.search(f"{left}{re.escape(w)}{right}", raw_joined, flags=re.IGNORECASE))
+        nw = cls._norm(w)
+        return bool(nw and nw in norm_blob)
+
     def check(self, *texts: str, mode: str = "strict") -> ComplianceReport:
         mode = mode if mode in COMPLIANCE_MODES else "strict"
         report = ComplianceReport(mode=mode)
         if mode == "off":
             return report
-        blob = self._norm("\n".join(t for t in texts if t))
+        raw_joined = "\n".join(t for t in texts if t)
+        norm_blob = self._norm(raw_joined)
         seen = set()
         for level, words in (("RED", self.red), ("YELLOW", self.yellow)):
             for w in words:
                 key = (level, w.lower())
                 if key in seen:
                     continue
-                if self._norm(w) and self._norm(w) in blob:
+                if self._matches_word(w, raw_joined, norm_blob):
                     seen.add(key)
                     report.hits.append({"word": w, "level": level})
         if report.red_hits:

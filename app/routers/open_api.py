@@ -715,12 +715,14 @@ async def _bg_prepare_catalog_batch(
     profile_id: Optional[int],
     inline_pipe: Optional[Dict[str, Any]],
 ) -> None:
-    for eid in entry_ids:
+    for idx, eid in enumerate(entry_ids):
         try:
             await item_publisher.pregenerate_catalog_entry(store, db, eid, profile_id, inline_pipe)
         except Exception:
             # pregenerate_catalog_entry 已将条目更新为 blocked 或 failed
-            continue
+            pass
+        if idx < len(entry_ids) - 1:
+            await asyncio.sleep(0.8)
 
 
 def _enqueue_catalog_import(
