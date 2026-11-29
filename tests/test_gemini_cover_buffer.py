@@ -57,17 +57,15 @@ class _FakeLifecycle:
 
 class GeminiCoverAndBufferTests(unittest.IsolatedAsyncioTestCase):
     def test_prompt_has_title_and_safety_constraints(self):
-        p_desk = build_gemini_cover_prompt(
+        p_auto = build_gemini_cover_prompt(
             "LoveCards表白墙源码学习参考资料",
             "完整源码 · 附说明",
             ["前后端完整文件", "附部署说明"],
-            theme="desk_shot",
+            theme="auto",
         )
-        self.assertIn("LoveCards表白墙", p_desk)
-        self.assertIn("完整源码 · 附说明", p_desk)
-        self.assertIn("禁止出现闲鱼Logo", p_desk)
-        self.assertIn("禁止在底部堆砌胶囊按钮", p_desk)
-        self.assertIn("终身更新", p_desk)
+        self.assertIn("LoveCards表白墙", p_auto)
+        self.assertIn("不要出现闲鱼Logo", p_auto)
+        self.assertIn("终身更新", p_auto)
 
         p_memo = build_gemini_cover_prompt(
             "【抖音赚钱】短视频运营实战训练营",
@@ -75,9 +73,17 @@ class GeminiCoverAndBufferTests(unittest.IsolatedAsyncioTestCase):
             ["26节实操视频", "起号全流程"],
             theme="memo_note",
         )
-        self.assertIn("备忘录", p_memo)
+        self.assertIn("便签风", p_memo)
         self.assertIn("✓ 26节实操视频", p_memo)
         self.assertNotIn("【抖音赚钱】", p_memo)
+
+        p_custom = build_gemini_cover_prompt(
+            "小学生字帖生成器",
+            "A4打印",
+            ["田字格", "米字格"],
+            custom_template="自定义海报：{title} | {subtitle} | {bullets}",
+        )
+        self.assertEqual(p_custom, "自定义海报：小学生字帖生成器 | A4打印 | 田字格 / 米字格")
 
     def test_reload_only_detection_saves_quota(self):
         self.assertTrue(
@@ -176,8 +182,23 @@ class GeminiCoverAndBufferTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(store.count_gemini_ready("acc1"), 1)
 
             sched = ShelfScheduler(db, store, _FakeLifecycle())
-            rep = await sched.replenish_gemini_buffer("acc1", {"enabled": True, "gemini_cover_buffer": 2})
+            # 默认未开启 gemini_auto_replenish 时，后台绝不静默调用 Gemini
+            self.assertIsNone(await sched.replenish_gemini_buffer("acc1", {"enabled": True, "gemini_cover_buffer": 2}))
+            self.assertEqual(len(gemini_calls), 2)
+
+            # 显式开启 gemini_auto_replenish 后，补充 1 张，且冷却期内不会连续调用第 2 次
+            rep = await sched.replenish_gemini_buffer(
+                "acc1",
+                {"enabled": True, "gemini_auto_replenish": True, "gemini_cover_buffer": 3, "gemini_min_interval_minutes": 15},
+            )
             self.assertEqual(rep["upgraded_catalog_id"], ids[2])
             self.assertEqual(store.count_gemini_ready("acc1"), 2)
             self.assertEqual(len(gemini_calls), 3)
             self.assertEqual(store.get_catalog_entry(ids[2])["cover_source"], "gemini_ready")
+            # 紧接着再次 tick，因未满 15 分钟冷却间隔，不会连续触发第 4 次生图
+            rep2 = await sched.replenish_gemini_buffer(
+                "acc1",
+                {"enabled": True, "gemini_auto_replenish": True, "gemini_cover_buffer": 3, "gemini_min_interval_minutes": 15},
+            )
+            self.assertIsNone(rep2)
+            self.assertEqual(len(gemini_calls), 3)

@@ -82,7 +82,8 @@ flowchart LR
 | `title_mode` | `"raw"` \| `"template"` \| `"ai"` | `"raw"` | • **`raw`（免 AI）**：原样采用请求传入的 `title`<br>• **`template`（免 AI）**：用规则词典替换黄线词并套用标题模板<br>• **`ai`**：调用大模型把粗糙原始标题改写为合规闲鱼标题（`≤30字`） |
 | `description_mode` | `"raw"` \| `"template"` \| `"ai"` | `"raw"` | • **`raw`（免 AI）**：原样采用请求传入的 `description`（为空时使用 `title`）<br>• **`template`（免 AI）**：在 `description` 末尾自动拼接 `append_footer_template`（如免责/不退换声明）<br>• **`ai`**：调用大模型根据标题与补充信息生成完整种草/学习资料详情文案 |
 | `cover_mode` | `"provided"` \| `"template_card"` \| `"ai_card"` \| `"gemini_raw"` | `"provided"` | • **`provided`（免生图）**：直接使用请求传入的 `images`（URL / Base64 / 本地路径）<br>• **`template_card`（免 AI）**：当未传图或显式指定时，用 Pillow + 中文字体直接把标题排版渲染成封面卡片图<br>• **`ai_card`**：先让 AI 提炼副标题与 3 条核心卖点，再渲染成高颜值知识卡片首图<br>• **`gemini_raw`（Gemini Plus 联动）**：通过本机 `auto-chat` 桥接调用 Gemini 网页端直出 1:1 海报封面，配合滑动水位线缓冲池（默认 8 件）按排期惰性补图，桥接离线时自动降级本地知识卡片不卡壳 |
-| `card_theme` | `"auto"` \| `"desk_shot"` \| `"memo_note"` \| `"minimal_zine"` \| `"folder_pack"` \| `"warm_paper"` \| `"clean_white"` \| `"dark_tech"` \| `"sage_note"` | `"warm_paper"` | 控制 `gemini_raw`（`auto` 混排 / 自然光书桌实拍 / 小红书备忘录 / 日系大留白 / 文件收纳卡）及本地卡片渲染器的视觉风格 |
+| `card_theme` | `"auto"` \| `"memo_note"` \| `"editorial_card"` \| `"desk_shot"` \| `"minimal_zine"` \| `"folder_pack"` \| `"warm_paper"` \| `"clean_white"` \| `"dark_tech"` \| `"sage_note"` | `"warm_paper"` | 控制 `gemini_raw`（`auto` 自由高审美混搭 / 荧光笔便签风 / 温暖现代插画卡 / 自然光桌面风 / 极简留白）及本地卡片渲染器的视觉风格 |
+| `cover_prompt_template` | `string` \| `null` | `null` | 可选：完全自定义 `gemini_raw` 的生图提示词模板，支持 `{title}` / `{subtitle}` / `{bullets}` 占位符 |
 
 ### 典型调用组合示例
 1. **场景 1：外部已有完整图文，纯当标准闲鱼发品 API 用（零 AI 介入）**

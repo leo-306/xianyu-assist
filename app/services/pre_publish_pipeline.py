@@ -22,8 +22,9 @@ from app.services.gemini_cover_client import (
 TITLE_MAX_LEN = 30
 CardThemeLiteral = Literal[
     "auto",
-    "desk_shot",
     "memo_note",
+    "editorial_card",
+    "desk_shot",
     "minimal_zine",
     "folder_pack",
     "warm_paper",
@@ -64,6 +65,9 @@ class PrePublishPipelineConfig(BaseModel):
     )
     title_prompt_template: Optional[str] = None
     description_prompt_template: Optional[str] = None
+    cover_prompt_template: Optional[str] = Field(
+        default=None, description="可选：自定义 Gemini 生图提示词模板，支持 {title} / {subtitle} / {bullets} 占位符"
+    )
     title_template: str = Field(default="{clean_name} 学习参考资料", description="template 标题模板")
     append_footer_template: Optional[str] = None
     card_theme: CardThemeLiteral = "warm_paper"
@@ -265,7 +269,9 @@ async def run_pipeline(
             cover_source = "gemini_pending"
             warnings.append("已达 Gemini 封面缓冲水位线，当前先保存本地卡片兜底，排期临近时自动补生成 Gemini 海报")
         else:
-            poster_prompt = build_gemini_cover_prompt(final_title, sub, bullets, config.card_theme)
+            poster_prompt = build_gemini_cover_prompt(
+                final_title, sub, bullets, config.card_theme, custom_template=config.cover_prompt_template
+            )
             gen_fn = gemini_fn or generate_gemini_cover
             try:
                 cover_bytes = await gen_fn(poster_prompt)

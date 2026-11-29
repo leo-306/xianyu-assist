@@ -43,7 +43,9 @@ DEFAULT_ACCOUNT_CFG = {
     "window_end": "22:00",
     "min_gap_minutes": 30,
     "profile_id": None,
+    "gemini_auto_replenish": False,
     "gemini_cover_buffer": 8,
+    "gemini_min_interval_minutes": 15,
     "stale_enabled": False,
     "stale_days": 14,
     "stale_action": "downshelf",
@@ -64,6 +66,7 @@ class ShelfScheduler:
         self._next_jitter_sec: Dict[str, float] = {}
         self._gemini_lock = asyncio.Lock()
         self._gemini_backoff_until: float = 0.0
+        self._last_gemini_call_at: float = 0.0
         self._task: Optional[asyncio.Task] = None
 
     # ---- config ----
@@ -127,9 +130,14 @@ class ShelfScheduler:
         e = self._pick_ready_candidate(cookie_id, cfg)
         if not e:
             return None
-        if e.get("cover_source") == "gemini_pending" and time.time() >= self._gemini_backoff_until:
+        if (
+            cfg.get("gemini_auto_replenish")
+            and e.get("cover_source") == "gemini_pending"
+            and time.time() >= self._gemini_backoff_until
+        ):
             try:
                 async with self._gemini_lock:
+                    self._last_gemini_call_at = time.time()
                     await upgrade_catalog_gemini_cover(self.store, self.db, e["id"])
                 e = self.store.get_catalog_entry(e["id"]) or e
             except Exception as exc:
@@ -151,10 +159,20 @@ class ShelfScheduler:
             logger.warning(f"货盘 {e['id']} 发布失败: {exc}")
             return {"catalog_id": e["id"], "error": str(exc)}
 
-    async def replenish_gemini_buffer(self, cookie_id: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """省额度滑动水位线：当 gemini_ready 数量低于缓冲阈值时，每次后台巡检慢速补生成 1 张 Gemini 海报。"""
+    async def replenish_gemini_buffer(
+        self, cookie_id: str, cfg: Dict[str, Any], now: Optional[datetime] = None
+    ) -> Optional[Dict[str, Any]]:
+        """省额度滑动水位线：仅当显式开启 ``gemini_auto_replenish``、处于工作时间窗内且满足最小冷却间隔时，慢速补 1 张图。"""
+        if not cfg.get("gemini_auto_replenish", False):
+            return None
+        if now is not None and not self.in_window(cfg, now):
+            return None
         buffer_limit = int(cfg.get("gemini_cover_buffer", 8))
-        if buffer_limit <= 0 or time.time() < self._gemini_backoff_until:
+        min_gap_sec = max(60, int(cfg.get("gemini_min_interval_minutes", 15)) * 60)
+        now_ts = time.time()
+        if buffer_limit <= 0 or now_ts < self._gemini_backoff_until:
+            return None
+        if self._last_gemini_call_at and (now_ts - self._last_gemini_call_at) < min_gap_sec:
             return None
         ready_cnt = self.store.count_gemini_ready(cookie_id)
         if ready_cnt >= buffer_limit:
@@ -163,6 +181,7 @@ class ShelfScheduler:
         if not nxt or self._gemini_lock.locked():
             return None
         async with self._gemini_lock:
+            self._last_gemini_call_at = time.time()
             try:
                 await upgrade_catalog_gemini_cover(self.store, self.db, nxt["id"])
                 new_cnt = self.store.count_gemini_ready(cookie_id)
@@ -171,12 +190,12 @@ class ShelfScheduler:
                 )
                 return {"upgraded_catalog_id": nxt["id"], "gemini_ready_count": new_cnt, "buffer_limit": buffer_limit}
             except GeminiBridgeUnavailableError as exc:
-                self._gemini_backoff_until = time.time() + 600
-                logger.debug(f"本机 auto-chat 未在线，Gemini 缓冲补充暂停 10 分钟: {exc}")
+                self._gemini_backoff_until = time.time() + 900
+                logger.debug(f"本机 auto-chat 未在线，Gemini 缓冲补充暂停 15 分钟: {exc}")
                 return {"deferred": str(exc)}
             except GeminiCoverError as exc:
-                self._gemini_backoff_until = time.time() + 300
-                logger.warning(f"补充 Gemini 封面 #{nxt['id']} 暂未成功（5 分钟后重试，保留兜底卡片）: {exc}")
+                self._gemini_backoff_until = time.time() + 900
+                logger.warning(f"补充 Gemini 封面 #{nxt['id']} 单次未完成（15 分钟冷却，不连环重试）: {exc}")
                 return {"retry_later": str(exc)}
 
     def find_stale_items(self, cookie_id: str, days: int) -> List[Dict[str, Any]]:
@@ -247,8 +266,8 @@ class ShelfScheduler:
             try:
                 if self.due_for_publish(cookie_id, cfg, now):
                     report[cookie_id] = await self.publish_next(cookie_id, cfg)
-                if cfg["enabled"]:
-                    buf_rep = await self.replenish_gemini_buffer(cookie_id, cfg)
+                if cfg["enabled"] and self.in_window(cfg, now):
+                    buf_rep = await self.replenish_gemini_buffer(cookie_id, cfg, now=now)
                     if buf_rep:
                         report[f"{cookie_id}:gemini_buffer"] = buf_rep
                 today = (now or datetime.now()).strftime("%Y-%m-%d")
@@ -273,10 +292,9 @@ class ShelfScheduler:
         logger.info(f"检测到 {len(pending)} 条未完成预生成的入池商品，后台自动续跑生成...")
         for idx, item in enumerate(pending):
             try:
-                buf_limit = int(self.account_cfg(item["cookie_id"]).get("gemini_cover_buffer", 8))
                 await pregenerate_catalog_entry(
                     self.store, self.db, item["id"],
-                    defer_gemini_if_buffer_full=True, buffer_limit=buf_limit,
+                    defer_gemini_if_buffer_full=True, buffer_limit=0,
                 )
             except Exception as exc:
                 logger.warning(f"续跑预生成 #{item['id']} 失败: {exc}")

@@ -9,6 +9,7 @@
 在开始任何功能开发前，请先阅读以下持久化文档：
 1. **[TODO.md](./TODO.md)**：全量优化点、分阶段待办 Checklist、目标模块路径与验收标准（完成某项后请同步勾选 `[x]`）。
 2. **[docs/OPENAPI_AND_PIPELINE_SPEC.md](./docs/OPENAPI_AND_PIPELINE_SPEC.md)**：对外 OpenAPI（创建商品、上下架、擦亮、发货绑定）接口契约，以及「配置化上架前 AI 标题/内容/封面图流水线」详细 Schema 规范。
+3. **[docs/XIANYU_GROWTH_AND_OPERATIONS_GUIDE.md](./docs/XIANYU_GROWTH_AND_OPERATIONS_GUIDE.md)**：闲鱼虚拟资料新号冷启动算法逻辑、“零点击”病因诊断、SEO 标题公式、封面视觉规律与人机协同破零 SOP。
 
 ---
 

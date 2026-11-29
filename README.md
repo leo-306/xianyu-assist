@@ -15,7 +15,7 @@
 
 ## 本分支（`xianyu-assist`）二次开发新增特性
 
-在完整保留上游多账号托管、AI 客服议价、自动卡密发货与买家互动能力的基础上，本分支重点构建了**对外标准 OpenAPI** 与**「批量上传自动预生成入池 $\rightarrow$ 每日定时限额错峰自动上架」**全链路闭环（详见 [docs/OPENAPI_AND_PIPELINE_SPEC.md](docs/OPENAPI_AND_PIPELINE_SPEC.md)）：
+在完整保留上游多账号托管、AI 客服议价、自动卡密发货与买家互动能力的基础上，本分支重点构建了**对外标准 OpenAPI** 与**「批量上传自动预生成入池 $\rightarrow$ 每日定时限额错峰自动上架」**全链路闭环（接口与流水线契约见 [docs/OPENAPI_AND_PIPELINE_SPEC.md](docs/OPENAPI_AND_PIPELINE_SPEC.md)，新号冷启动与流量破零方法论见 [docs/XIANYU_GROWTH_AND_OPERATIONS_GUIDE.md](docs/XIANYU_GROWTH_AND_OPERATIONS_GUIDE.md)）：
 
 1. **标准 RESTful OpenAPI（`/api/v1/open/*`）**：
    - 支持静态密钥（`X-API-Key: xyb_sk_...` / `Bearer xyb_sk_...`）与后台管理员 JWT 双兼容鉴权，方便外部 AI Agent、MCP Server、CLI 脚本或 n8n 直接调用。

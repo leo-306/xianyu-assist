@@ -53,6 +53,7 @@ class PipelineInlineIn(BaseModel):
     ai_provider_override: Optional[AIProviderOverride] = None
     title_prompt_template: Optional[str] = None
     description_prompt_template: Optional[str] = None
+    cover_prompt_template: Optional[str] = None
     title_template: Optional[str] = None
     append_footer_template: Optional[str] = None
     card_theme: Optional[CardThemeLiteral] = None
@@ -710,18 +711,6 @@ class CatalogUpdateIn(BaseModel):
     price: Optional[float] = Field(default=None, gt=0)
 
 
-def _account_gemini_buffer(db, cookie_id: str) -> int:
-    raw = db.get_system_setting("shelf_scheduler_config")
-    try:
-        cfg = json.loads(raw) if raw else {}
-        acc = (cfg.get("accounts") or {}).get(cookie_id) or {}
-        if "gemini_cover_buffer" in acc:
-            return int(acc["gemini_cover_buffer"])
-    except Exception:
-        pass
-    return item_publisher.DEFAULT_GEMINI_COVER_BUFFER
-
-
 async def _bg_prepare_catalog_batch(
     store: OpenApiStore,
     db,
@@ -730,7 +719,8 @@ async def _bg_prepare_catalog_batch(
     profile_id: Optional[int],
     inline_pipe: Optional[Dict[str, Any]],
 ) -> None:
-    buf_limit = _account_gemini_buffer(db, cookie_id)
+    # 批量入池阶段统一先快速生成标题/描述与本地卡片兜底（buffer_limit=0），绝不在导入瞬间连环弹出多个浏览器标签页；
+    # 若开启了后台自动补图开关，由调度器按最小冷却间隔（默认15分钟/张）平滑补齐水位线。
     for idx, eid in enumerate(entry_ids):
         try:
             await item_publisher.pregenerate_catalog_entry(
@@ -740,7 +730,7 @@ async def _bg_prepare_catalog_batch(
                 profile_id,
                 inline_pipe,
                 defer_gemini_if_buffer_full=True,
-                buffer_limit=buf_limit,
+                buffer_limit=0,
             )
         except Exception:
             # pregenerate_catalog_entry 已将条目更新为 blocked 或 failed
@@ -799,7 +789,9 @@ class SchedulerAccountCfg(BaseModel):
     window_end: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
     min_gap_minutes: int = Field(default=30, ge=1, le=600)
     profile_id: Optional[int] = None
+    gemini_auto_replenish: bool = False
     gemini_cover_buffer: int = Field(default=8, ge=0, le=50)
+    gemini_min_interval_minutes: int = Field(default=15, ge=5, le=240)
     stale_enabled: bool = False
     stale_days: int = Field(default=14, ge=1, le=365)
     stale_action: Literal["downshelf", "downshelf_reshelf", "reshelf_retitled"] = "downshelf"

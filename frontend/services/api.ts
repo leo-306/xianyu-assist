@@ -1560,7 +1560,10 @@ export interface PipelineConfig {
   title_mode: 'raw' | 'template' | 'ai';
   description_mode: 'raw' | 'template' | 'ai';
   cover_mode: 'provided' | 'template_card' | 'ai_card' | 'gemini_raw';
-  card_theme?: 'auto' | 'desk_shot' | 'memo_note' | 'minimal_zine' | 'folder_pack' | 'warm_paper' | 'clean_white' | 'dark_tech' | 'sage_note';
+  card_theme?: 'auto' | 'memo_note' | 'editorial_card' | 'desk_shot' | 'minimal_zine' | 'folder_pack' | 'warm_paper' | 'clean_white' | 'dark_tech' | 'sage_note';
+  title_prompt_template?: string | null;
+  description_prompt_template?: string | null;
+  cover_prompt_template?: string | null;
   [key: string]: any;
 }
 
@@ -1609,7 +1612,9 @@ export interface SchedulerAccountConfig {
   window_end: string;
   min_gap_minutes: number;
   profile_id: number | null;
+  gemini_auto_replenish?: boolean;
   gemini_cover_buffer?: number;
+  gemini_min_interval_minutes?: number;
   stale_enabled: boolean;
   stale_days: number;
   stale_action: 'downshelf' | 'downshelf_reshelf' | 'reshelf_retitled';

@@ -93,6 +93,7 @@ const PublishCenter: React.FC = () => {
   const [schedLast, setSchedLast] = useState<Record<string, any>>({});
   const [profileName, setProfileName] = useState('');
   const [showWordlist, setShowWordlist] = useState(false);
+  const [showPrompts, setShowPrompts] = useState(false);
   const [customRed, setCustomRed] = useState('');
   const [customYellow, setCustomYellow] = useState('');
   const [customRep, setCustomRep] = useState('');
@@ -308,7 +309,8 @@ const PublishCenter: React.FC = () => {
 
   const defaultSched: SchedulerAccountConfig = {
     enabled: false, daily_quota: 3, window_start: '10:00', window_end: '22:00', min_gap_minutes: 30,
-    profile_id: null, gemini_cover_buffer: 8, stale_enabled: false, stale_days: 14, stale_action: 'downshelf', stale_dry_run: true,
+    profile_id: null, gemini_auto_replenish: false, gemini_cover_buffer: 8, gemini_min_interval_minutes: 15,
+    stale_enabled: false, stale_days: 14, stale_action: 'downshelf', stale_dry_run: true,
   };
   const s = sched || defaultSched;
   const patchSched = (patch: Partial<SchedulerAccountConfig>) => setSched({ ...s, ...patch });
@@ -338,6 +340,13 @@ const PublishCenter: React.FC = () => {
               </button>
               <button
                 type="button"
+                onClick={() => setShowPrompts(v => !v)}
+                className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs"
+              >
+                自定义 AI 提示词
+              </button>
+              <button
+                type="button"
                 onClick={() => setShowWordlist(v => !v)}
                 className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs"
               >
@@ -360,19 +369,19 @@ const PublishCenter: React.FC = () => {
             options={[['raw', '原样直通'], ['template', '拼接声明模板'], ['ai', 'AI 生成']]} />
           <SelectField label="封面图" value={pipeline.cover_mode} onChange={v => setPipeline({ ...pipeline, cover_mode: v as any })}
             options={[
-              ['provided', '使用原图'],
-              ['template_card', '自动知识卡片'],
-              ['ai_card', 'AI 提炼卡片'],
-              ['gemini_raw', 'Gemini 真人感/手账封面'],
+              ['provided', '使用原图（免生图）'],
+              ['template_card', '自动知识卡片（纯本地）'],
+              ['ai_card', 'AI 提炼卡片（本地渲染）'],
+              ['gemini_raw', 'Gemini AI 生图（可选）'],
             ]} />
           <SelectField label="封面视觉风格" value={pipeline.card_theme || (pipeline.cover_mode === 'gemini_raw' ? 'auto' : 'warm_paper')} onChange={v => setPipeline({ ...pipeline, card_theme: v as any })}
             options={pipeline.cover_mode === 'gemini_raw'
               ? [
-                  ['auto', '智能自然混排（防模板号）'],
-                  ['desk_shot', '自然光书桌iPad实拍（推荐）'],
-                  ['memo_note', '小红书荧光笔备忘录'],
-                  ['minimal_zine', '日系大留白纸感杂志'],
-                  ['folder_pack', '清爽文件收纳卡'],
+                  ['auto', '自由高审美混搭（默认）'],
+                  ['memo_note', '极简荧光笔便签风'],
+                  ['editorial_card', '温暖现代界面/轻插画卡'],
+                  ['desk_shot', '自然光桌面随手拍'],
+                  ['minimal_zine', '极简留白卡片风'],
                 ]
               : [
                   ['warm_paper', '米白书卷'],
@@ -398,6 +407,28 @@ const PublishCenter: React.FC = () => {
             <button type="button" onClick={saveProfile} className="ios-btn-secondary flex items-center gap-1 rounded-md px-2 py-1 text-xs"><Save className="h-3.5 w-3.5" />保存预设</button>
           </div>
         </div>
+
+        {showPrompts && (
+          <div className="border-t border-gray-200 bg-amber-50/40 p-4 text-xs">
+            <p className="mb-2 text-gray-600">
+              留空即使用系统内置灵活默认模板；填写后将覆盖对应环节提示词（可点上方「保存预设」固化保存为多套方案）。
+            </p>
+            <div className="grid gap-3 md:grid-cols-3">
+              <label className="block">
+                <span className="font-semibold text-gray-700">自定义标题改写 Prompt（占位符：{'{raw_title}'}）</span>
+                <textarea rows={3} className="ios-input mt-1 w-full rounded-md px-2.5 py-1.5 text-xs" value={pipeline.title_prompt_template || ''} onChange={e => setPipeline({ ...pipeline, title_prompt_template: e.target.value || null })} placeholder="留空使用默认自然搜索标题模板" />
+              </label>
+              <label className="block">
+                <span className="font-semibold text-gray-700">自定义详情文案 Prompt（占位符：{'{title}'}, {'{extra}'}）</span>
+                <textarea rows={3} className="ios-input mt-1 w-full rounded-md px-2.5 py-1.5 text-xs" value={pipeline.description_prompt_template || ''} onChange={e => setPipeline({ ...pipeline, description_prompt_template: e.target.value || null })} placeholder="留空使用默认个人卖家详情模板" />
+              </label>
+              <label className="block">
+                <span className="font-semibold text-indigo-700">自定义 Gemini 生图 Prompt（占位符：{'{title}'}, {'{subtitle}'}, {'{bullets}'}）</span>
+                <textarea rows={3} className="ios-input mt-1 w-full rounded-md px-2.5 py-1.5 text-xs" value={pipeline.cover_prompt_template || ''} onChange={e => setPipeline({ ...pipeline, cover_prompt_template: e.target.value || null })} placeholder="留空使用内置松弛多风格提示词（便签风 / 温暖插画卡自由发挥）" />
+              </label>
+            </div>
+          </div>
+        )}
 
         {showWordlist && (
           <div className="border-t border-gray-200 bg-gray-50/60 p-4 text-xs">
@@ -556,9 +587,12 @@ const PublishCenter: React.FC = () => {
               <SelectField label="未预制条目兜底预设" value={String(s.profile_id ?? '')} onChange={v => patchSched({ profile_id: v ? Number(v) : null })}
                 options={[['', '原样直通'], ...profiles.map(p => [String(p.id), p.name] as [string, string])]} />
             </div>
-            <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
-              <label className="block"><span className="field-label">Gemini封面缓冲水位(件)</span>
+            <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-7">
+              <SelectField label="后台自动补Gemini图" value={s.gemini_auto_replenish ? '1' : '0'} onChange={v => patchSched({ gemini_auto_replenish: v === '1' })} options={[['0', '关闭（仅手动生图）'], ['1', '开启（时间窗慢速补图）']]} />
+              <label className="block"><span className="field-label">Gemini缓冲水位(件)</span>
                 <input type="number" min={0} max={50} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.gemini_cover_buffer ?? 8} onChange={e => patchSched({ gemini_cover_buffer: Number(e.target.value) })} /></label>
+              <label className="block"><span className="field-label">生图最小间隔(分钟)</span>
+                <input type="number" min={5} max={240} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.gemini_min_interval_minutes ?? 15} onChange={e => patchSched({ gemini_min_interval_minutes: Number(e.target.value) })} /></label>
               <SelectField label="滞销保鲜" value={s.stale_enabled ? '1' : '0'} onChange={v => patchSched({ stale_enabled: v === '1' })} options={[['0', '关闭'], ['1', '开启']]} />
               <label className="block"><span className="field-label">上架满(天)</span>
                 <input type="number" min={1} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.stale_days} onChange={e => patchSched({ stale_days: Number(e.target.value) })} /></label>

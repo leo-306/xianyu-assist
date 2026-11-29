@@ -302,7 +302,9 @@ async def upgrade_catalog_gemini_cover(
     except Exception:
         pass
 
-    prompt = build_gemini_cover_prompt(title, sub, bullets, cfg.card_theme)
+    prompt = build_gemini_cover_prompt(
+        title, sub, bullets, cfg.card_theme, custom_template=cfg.cover_prompt_template
+    )
     gen_fn = gemini_fn or generate_gemini_cover
     img_bytes = await gen_fn(prompt)
     cover_path = save_prepared_cover(entry_id, img_bytes)
