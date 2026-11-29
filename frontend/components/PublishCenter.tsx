@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarClock, Eye, FileUp, Loader2, Rocket, Save, ShieldAlert, Trash2, X } from 'lucide-react';
+import { CalendarClock, CheckCircle2, Eye, FileUp, Image as ImageIcon, Loader2, RefreshCw, Rocket, Save, ShieldAlert, Sparkles, Trash2, X } from 'lucide-react';
 import {
   CatalogEntry,
   PipelineConfig,
@@ -10,6 +10,7 @@ import {
   deletePublishProfile,
   getAccountDetails,
   getCatalog,
+  getCatalogCover,
   getComplianceWordlist,
   getPublishProfiles,
   getShelfScheduler,
@@ -39,7 +40,13 @@ const LEVEL_STYLE: Record<string, string> = {
 };
 const LEVEL_TEXT: Record<string, string> = { GREEN: '绿·可上架', YELLOW: '黄·需脱敏', RED: '红·已拦截' };
 
-const STATUS_TEXT: Record<string, string> = { ready: '待发布', published: '已发布', failed: '失败', blocked: '合规拦截' };
+const STATUS_TEXT: Record<string, string> = {
+  preparing: '后台生成图文入池中…',
+  ready: '已入池·待定时上架',
+  published: '已上架',
+  failed: '异常待处理',
+  blocked: '红线拦截',
+};
 
 // 本地即时提示词表；最终以服务端合规检测与自定义词库结果为准
 const RED_HINT = ['比特币', '虚拟货币', '矿机', '外挂', '修改器', '私服', '代挂', '盗版', '加微信', '微信号'];
@@ -77,6 +84,7 @@ const PublishCenter: React.FC = () => {
   const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
   const [showImportModal, setShowImportModal] = useState(false);
   const [importText, setImportText] = useState('');
+  const [autoPrepareOnImport, setAutoPrepareOnImport] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<{ id: number; title: string; desc: string; cover?: string; level: string; warnings: string[] } | null>(null);
@@ -113,13 +121,25 @@ const PublishCenter: React.FC = () => {
     (async () => {
       const [accs, profs] = await Promise.all([getAccountDetails(), getPublishProfiles()]);
       setAccounts(accs);
-      setProfiles(profs.profiles || []);
+      const profList = profs.profiles || [];
+      setProfiles(profList);
       const first = accs[0]?.id || '';
       setCookieId(first);
       await Promise.all([loadCatalog(first), loadSched(first), loadWordlist()]);
     })().catch(() => notify('加载发布中心失败', 'error'));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // 当池中有条目正在后台生成标题/正文/封面图时，每 3 秒自动刷新状态
+  const hasPreparing = useMemo(() => catalog.some(c => c.status === 'preparing'), [catalog]);
+  useEffect(() => {
+    if (!hasPreparing) return undefined;
+    const timer = window.setInterval(() => {
+      void loadCatalog(cookieId);
+    }, 3000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasPreparing, cookieId]);
 
   const applyProfile = (id: number | null) => {
     setProfileId(id);
@@ -129,6 +149,22 @@ const PublishCenter: React.FC = () => {
     }
     const p = profiles.find(x => x.id === id);
     if (p) setPipeline({ ...DEFAULT_PIPELINE, ...p.config });
+  };
+
+  const switchToAiPreset = () => {
+    const aiProf = profiles.find(p => p.config.title_mode === 'ai' && p.config.cover_mode === 'ai_card');
+    if (aiProf) {
+      applyProfile(aiProf.id);
+    } else {
+      setProfileId(null);
+      setPipeline({
+        compliance_mode: 'strict',
+        title_mode: 'ai',
+        description_mode: 'ai',
+        cover_mode: 'ai_card',
+        card_theme: 'warm_paper',
+      });
+    }
   };
 
   const extraRedList = useMemo(() => customRed.split(/[,，\n]/).map(x => x.trim()).filter(Boolean), [customRed]);
@@ -148,10 +184,15 @@ const PublishCenter: React.FC = () => {
       const res = await importCatalog({
         cookie_id: cookieId,
         profile_id: profileId,
+        pipeline,
+        auto_prepare: autoPrepareOnImport,
         items: valid.map(({ level: _l, ...rest }) => rest),
       });
       const blocked = res.results.filter(r => r.status === 'blocked').length;
-      notify(`已导入 ${res.results.length} 条，其中 ${blocked} 条命中红线被拦截`, blocked ? 'warning' : 'success');
+      const msg = autoPrepareOnImport
+        ? `已提交 ${res.results.length} 条入池，后台正在自动生成标题/描述/封面图（红线拦截 ${blocked} 条）`
+        : `已原样导入 ${res.results.length} 条（红线拦截 ${blocked} 条）`;
+      notify(msg, blocked ? 'warning' : 'success');
       setImportText('');
       setShowImportModal(false);
       await loadCatalog();
@@ -162,11 +203,33 @@ const PublishCenter: React.FC = () => {
     }
   };
 
-  const handlePreview = async (entry: CatalogEntry) => {
+  const handleViewPrepared = async (entry: CatalogEntry) => {
+    if (entry.prepared_title) {
+      setBusyId(entry.id);
+      let cover: string | undefined;
+      if (entry.has_prepared_cover) {
+        const c = await getCatalogCover(entry.id);
+        if (c.success && c.cover_base64) cover = c.cover_base64;
+      }
+      setBusyId(null);
+      setPreview({
+        id: entry.id,
+        title: entry.prepared_title,
+        desc: entry.prepared_description || entry.description,
+        cover,
+        level: entry.compliance_level || 'GREEN',
+        warnings: [],
+      });
+      return;
+    }
+    await handleRegenerate(entry);
+  };
+
+  const handleRegenerate = async (entry: CatalogEntry) => {
     setBusyId(entry.id);
     const res = await previewCatalogEntry(entry.id, { profile_id: profileId, pipeline });
     setBusyId(null);
-    if (!res.success) { notify(res.message || '预览失败', 'error'); return; }
+    if (!res.success) { notify(res.message || '生成失败', 'error'); return; }
     setPreview({
       id: entry.id,
       title: res.final_title,
@@ -175,12 +238,17 @@ const PublishCenter: React.FC = () => {
       level: res.compliance?.risk_level || 'GREEN',
       warnings: res.warnings || [],
     });
+    await loadCatalog();
   };
 
   const handlePublish = async (entry: CatalogEntry) => {
-    if (!await confirmAction(`使用当前流水线开关立即发布「${entry.raw_title}」并绑定自动发货？`, { title: '发布上架', confirmLabel: '立即发布' })) return;
+    const useTitle = entry.prepared_title || entry.raw_title;
+    if (!await confirmAction(`立即发布「${useTitle}」并绑定自动发货？`, { title: '发布上架', confirmLabel: '立即发布' })) return;
     setBusyId(entry.id);
-    const res = await publishCatalogEntry(entry.id, { profile_id: profileId, pipeline });
+    // 若条目已有预制好的标题/描述/封面，直接零延迟采用预制成果上架；否则按当前面板开关生成上架
+    const res = entry.prepared_title
+      ? await publishCatalogEntry(entry.id)
+      : await publishCatalogEntry(entry.id, { profile_id: profileId, pipeline });
     setBusyId(null);
     notify(res.success ? `发布成功：${res.item_id}` : `发布失败：${res.message}`, res.success ? 'success' : 'error');
     await loadCatalog();
@@ -234,23 +302,35 @@ const PublishCenter: React.FC = () => {
   const patchSched = (patch: Partial<SchedulerAccountConfig>) => setSched({ ...s, ...patch });
 
   const aiUsed = pipeline.title_mode === 'ai' || pipeline.description_mode === 'ai' || pipeline.cover_mode === 'ai_card';
+  const readyCount = catalog.filter(c => c.status === 'ready').length;
+  const preparingCount = catalog.filter(c => c.status === 'preparing').length;
+  const publishedCount = catalog.filter(c => c.status === 'published').length;
 
   return (
     <div className="space-y-4">
       <section className="section-panel">
         <SectionHeader
           title="上架前流水线开关"
-          description="每一环节独立可选，默认全部原样直通、不调用 AI；可一键切换命名预设或自定义词库。"
+          description="每一环节独立可选：既可原样直通，也可选择「预设B-AI全自动」让系统自动生成标题、详情与封面卡片并存入待发池。"
           icon={Rocket}
           actions={(
-            <button
-              type="button"
-              onClick={() => setShowWordlist(v => !v)}
-              className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs"
-            >
-              <ShieldAlert className="h-3.5 w-3.5" />
-              合规词库（红{builtinCounts.red + extraRedList.length}/黄{builtinCounts.yellow + extraYellowList.length}）
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={switchToAiPreset}
+                className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs text-amber-800"
+              >
+                <Sparkles className="h-3.5 w-3.5" />一键切为 AI 全自动生成
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowWordlist(v => !v)}
+                className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs"
+              >
+                <ShieldAlert className="h-3.5 w-3.5" />
+                合规词库（红{builtinCounts.red + extraRedList.length}/黄{builtinCounts.yellow + extraYellowList.length}）
+              </button>
+            </div>
           )}
         />
         <div className="grid gap-3 p-4 md:grid-cols-4 xl:grid-cols-7">
@@ -270,7 +350,7 @@ const PublishCenter: React.FC = () => {
             options={[['warm_paper', '米白书卷'], ['clean_white', '极简浅灰'], ['dark_tech', '深色极客'], ['sage_note', '清透豆绿']]} />
         </div>
         <div className="flex flex-wrap items-center gap-2 border-t border-gray-100 px-4 py-3 text-xs text-gray-500">
-          {aiUsed ? <span className="text-amber-700">当前方案按需调用 AI（消耗模型额度）</span> : <span className="text-emerald-700">当前方案纯本地执行（零 Token 消耗）</span>}
+          {aiUsed ? <span className="text-amber-700">当前方案按需调用 AI（自动生成标题/描述/封面图）</span> : <span className="text-emerald-700">当前方案纯本地执行（零 Token 消耗）</span>}
           <div className="ml-auto flex flex-wrap items-center gap-2">
             {profileId !== null && (
               <button type="button" onClick={() => void removeCurrentProfile()} className="rounded-md px-2 py-1 text-xs text-red-500 hover:bg-red-50">
@@ -307,49 +387,90 @@ const PublishCenter: React.FC = () => {
 
       <section className="section-panel">
         <SectionHeader
-          title="智能货盘库"
-          description="支持批量导入货盘、实时合规标注、单条预览当前流水线生成效果，并一键发布上架绑定自动发货。"
+          title={`待发预设商品池（待发 ${readyCount} · 生成中 ${preparingCount} · 已上架 ${publishedCount}）`}
+          description="批量上传商品后，系统自动在后台生成最终标题、描述文案与封面图并固化到本池；开启下方定时配额后每天自动从池中取件上架。"
           icon={Rocket}
           actions={(
-            <button
-              type="button"
-              onClick={() => setShowImportModal(true)}
-              className="ios-btn-primary flex items-center gap-1.5 rounded-md px-3 py-2 text-sm"
-            >
-              <FileUp className="h-4 w-4" />批量导入货盘
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void loadCatalog(cookieId)}
+                className="ios-btn-secondary flex items-center gap-1 rounded-md px-2.5 py-2 text-xs"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${hasPreparing ? 'animate-spin' : ''}`} />刷新池状态
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowImportModal(true)}
+                className="ios-btn-primary flex items-center gap-1.5 rounded-md px-3 py-2 text-sm"
+              >
+                <FileUp className="h-4 w-4" />批量上传入池
+              </button>
+            </div>
           )}
         />
         <div className="divide-y divide-gray-200">
           {catalog.length === 0 && (
             <div className="p-6 text-center text-sm text-gray-500">
-              当前账号货盘为空，点击右上角「批量导入货盘」导入待发清单。
+              待发商品池为空。点击右上角「批量上传入池」，系统将自动批量生成标题、描述与封面图并存入池中，按每日配额定时上架。
             </div>
           )}
           {catalog.map(e => (
             <div key={e.id} className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 text-sm">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
-                  <span className="font-semibold text-gray-900">{e.raw_title}</span>
+                  <span className="font-semibold text-gray-900">{e.prepared_title || e.raw_title}</span>
                   <span className={`rounded px-1.5 py-0.5 text-xs ${LEVEL_STYLE[e.compliance_level]}`}>{LEVEL_TEXT[e.compliance_level]}</span>
-                  <span className="text-xs text-gray-500">{STATUS_TEXT[e.status] || e.status} · ¥{e.price}</span>
-                  {e.delivery_content && <span className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700">含自动发货内容</span>}
+                  <span className={`rounded px-1.5 py-0.5 text-xs ${
+                    e.status === 'preparing' ? 'bg-amber-50 text-amber-700' :
+                    e.status === 'ready' ? 'bg-emerald-50 text-emerald-700' :
+                    e.status === 'published' ? 'bg-gray-100 text-gray-600' : 'bg-red-50 text-red-600'
+                  }`}>
+                    {STATUS_TEXT[e.status] || e.status}
+                  </span>
+                  <span className="text-xs font-medium text-gray-600">¥{e.price}</span>
+                  {e.prepared_title && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-emerald-50 px-1.5 py-0.5 text-xs text-emerald-700">
+                      <CheckCircle2 className="h-3 w-3" />文案已预制
+                    </span>
+                  )}
+                  {e.has_prepared_cover && (
+                    <span className="inline-flex items-center gap-0.5 rounded bg-purple-50 px-1.5 py-0.5 text-xs text-purple-700">
+                      <ImageIcon className="h-3 w-3" />封面已生成
+                    </span>
+                  )}
+                  {e.delivery_content && <span className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700">含自动发货网盘</span>}
                 </div>
+                {e.prepared_title && e.prepared_title !== e.raw_title && (
+                  <p className="mt-0.5 truncate text-xs text-gray-400">原始名称：{e.raw_title}</p>
+                )}
+                {e.prepared_description && (
+                  <p className="mt-0.5 line-clamp-1 text-xs text-gray-500">{e.prepared_description}</p>
+                )}
                 {e.error && <p className="mt-0.5 text-xs text-red-500">{e.error}</p>}
                 {e.item_id && <p className="mt-0.5 text-xs text-gray-400">线上商品 ID: {e.item_id}</p>}
               </div>
               <div className="flex items-center gap-1.5">
+                {e.status === 'preparing' && (
+                  <span className="flex items-center gap-1 text-xs text-amber-700">
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />生成中
+                  </span>
+                )}
                 {(e.status === 'ready' || e.status === 'failed') && (
                   <>
-                    <button type="button" disabled={busyId === e.id} onClick={() => handlePreview(e)} className="ios-btn-secondary flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs">
-                      {busyId === e.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}预览生成效果
+                    <button type="button" disabled={busyId === e.id} onClick={() => void handleViewPrepared(e)} className="ios-btn-secondary flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs">
+                      {busyId === e.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}
+                      {e.prepared_title ? '查看预制图文' : '生成预制图文'}
                     </button>
-                    <button type="button" disabled={busyId === e.id} onClick={() => handlePublish(e)} className="ios-btn-primary flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs">
-                      <Rocket className="h-3.5 w-3.5" />立即发布并绑定发货
+                    <button type="button" disabled={busyId === e.id} onClick={() => void handleRegenerate(e)} className="ios-btn-secondary flex items-center gap-1 rounded-md px-2 py-1.5 text-xs" title="按顶部当前开关重新生成">
+                      <RefreshCw className="h-3.5 w-3.5" />重生成
+                    </button>
+                    <button type="button" disabled={busyId === e.id} onClick={() => void handlePublish(e)} className="ios-btn-primary flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs">
+                      <Rocket className="h-3.5 w-3.5" />立即上架
                     </button>
                   </>
                 )}
-                <button type="button" onClick={() => handleDelete(e)} className="rounded-md p-2 text-red-500 hover:bg-red-50" aria-label="删除"><Trash2 className="h-4 w-4" /></button>
+                <button type="button" onClick={() => void handleDelete(e)} className="rounded-md p-2 text-red-500 hover:bg-red-50" aria-label="删除"><Trash2 className="h-4 w-4" /></button>
               </div>
             </div>
           ))}
@@ -358,7 +479,7 @@ const PublishCenter: React.FC = () => {
           <div className="border-t border-gray-200 bg-amber-50/30 p-4 text-sm">
             <div className="flex items-center justify-between">
               <span className="font-semibold">
-                流水线预览结果（条目 #{preview.id}）
+                池内预制成果（条目 #{preview.id}）
                 <span className={`ml-2 rounded px-1.5 py-0.5 text-xs ${LEVEL_STYLE[preview.level]}`}>{LEVEL_TEXT[preview.level]}</span>
               </span>
               <button type="button" className="text-xs text-gray-500 hover:underline" onClick={() => setPreview(null)}>关闭预览</button>
@@ -372,20 +493,24 @@ const PublishCenter: React.FC = () => {
       </section>
 
       <section className="section-panel">
-        <SectionHeader title="定时定量错峰铺货与滞销保鲜" description="按账号每日配额与时间窗随机间隔发布绿线货盘；滞销保鲜默认启用安全预演（dry_run）。" icon={CalendarClock} />
+        <SectionHeader
+          title="每日定时限额错峰上架调度器（全自动后台运行）"
+          description="开启「自动铺货」并保存后，后台调度器会在允许时间窗内按每日配额与随机抖动间隔，自动从上方待发池取出已预制好的商品发布上架并绑定网盘发货。"
+          icon={CalendarClock}
+        />
         {!cookieId ? <p className="p-4 text-sm text-gray-500">请先选择账号</p> : (
           <div className="space-y-3 p-4">
             <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
-              <SelectField label="自动铺货" value={s.enabled ? '1' : '0'} onChange={v => patchSched({ enabled: v === '1' })} options={[['0', '关闭'], ['1', '开启']]} />
-              <label className="block"><span className="field-label">每日配额</span>
+              <SelectField label="自动铺货总开关" value={s.enabled ? '1' : '0'} onChange={v => patchSched({ enabled: v === '1' })} options={[['0', '关闭'], ['1', '开启（每日自动上架）']]} />
+              <label className="block"><span className="field-label">每日上架限额(件)</span>
                 <input type="number" min={1} max={20} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.daily_quota} onChange={e => patchSched({ daily_quota: Number(e.target.value) })} /></label>
-              <label className="block"><span className="field-label">开始时间</span>
+              <label className="block"><span className="field-label">每日开始时间</span>
                 <input type="time" className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.window_start} onChange={e => patchSched({ window_start: e.target.value })} /></label>
-              <label className="block"><span className="field-label">结束时间</span>
+              <label className="block"><span className="field-label">每日结束时间</span>
                 <input type="time" className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.window_end} onChange={e => patchSched({ window_end: e.target.value })} /></label>
-              <label className="block"><span className="field-label">最小间隔(分钟)</span>
+              <label className="block"><span className="field-label">最小错峰间隔(分钟)</span>
                 <input type="number" min={1} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.min_gap_minutes} onChange={e => patchSched({ min_gap_minutes: Number(e.target.value) })} /></label>
-              <SelectField label="使用预设" value={String(s.profile_id ?? '')} onChange={v => patchSched({ profile_id: v ? Number(v) : null })}
+              <SelectField label="未预制条目兜底预设" value={String(s.profile_id ?? '')} onChange={v => patchSched({ profile_id: v ? Number(v) : null })}
                 options={[['', '原样直通'], ...profiles.map(p => [String(p.id), p.name] as [string, string])]} />
             </div>
             <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
@@ -397,9 +522,9 @@ const PublishCenter: React.FC = () => {
               <SelectField label="安全模式" value={s.stale_dry_run ? '1' : '0'} onChange={v => patchSched({ stale_dry_run: v === '1' })} options={[['1', '仅预演(dry_run)'], ['0', '真实执行']]} />
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={async () => { await saveShelfScheduler(cookieId, s); notify('调度配置已保存', 'success'); await loadSched(); }}>保存调度配置</button>
-              <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runShelfSchedulerTick(); notify(`已执行一次调度：${JSON.stringify(r.report).slice(0, 120)}`, 'info'); await loadCatalog(); }}>立即执行一次</button>
-              {schedLast.at && <span className="text-xs text-gray-400">上次调度 {schedLast.at}</span>}
+              <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={async () => { await saveShelfScheduler(cookieId, s); notify('调度配置已保存生效', 'success'); await loadSched(); }}>保存调度配置</button>
+              <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runShelfSchedulerTick(); notify(`已触发一次调度巡检：${JSON.stringify(r.report).slice(0, 120)}`, 'info'); await loadCatalog(); }}>立即触发一次巡检</button>
+              {schedLast.at && <span className="text-xs text-gray-400">上次后台巡检 {schedLast.at}</span>}
             </div>
           </div>
         )}
@@ -410,19 +535,35 @@ const PublishCenter: React.FC = () => {
           <div className="modal-container modal-container-lg">
             <div className="modal-header flex items-center justify-between gap-4">
               <div>
-                <h3 className="text-lg font-bold text-gray-900">批量导入货盘</h3>
-                <p className="mt-1 text-xs text-gray-500">支持竖线（|）或 CSV（,）分隔：原始标题 | 售价 | 网盘发货内容 | 可选图片URL，实时展示红/黄/绿合规标签。</p>
+                <h3 className="text-lg font-bold text-gray-900">批量上传商品并自动预生成入池</h3>
+                <p className="mt-1 text-xs text-gray-500">支持竖线（|）或 CSV（,）分隔：原始标题 | 售价 | 网盘发货内容 | 可选图片URL。</p>
               </div>
               <button type="button" onClick={() => setShowImportModal(false)} className="rounded p-2 text-gray-500 hover:bg-gray-100" aria-label="关闭">
                 <X className="h-5 w-5" />
               </button>
             </div>
             <div className="modal-body space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50/70 px-3 py-2 text-xs">
+                <label className="flex cursor-pointer items-center gap-2 font-semibold text-gray-800">
+                  <input
+                    type="checkbox"
+                    className="h-4 w-4 accent-amber-500"
+                    checked={autoPrepareOnImport}
+                    onChange={e => setAutoPrepareOnImport(e.target.checked)}
+                  />
+                  导入后立即在后台按当前流水线开关自动生成标题、描述与封面图并固化到待发池
+                </label>
+                {pipeline.title_mode === 'raw' && pipeline.cover_mode === 'provided' && (
+                  <button type="button" onClick={switchToAiPreset} className="font-semibold text-amber-800 underline">
+                    当前为原样直通，点此切换为「AI全自动生成标题+详情+封面卡片」
+                  </button>
+                )}
+              </div>
               <textarea
                 className="ios-input h-44 w-full rounded-md px-3 py-2 text-sm"
                 value={importText}
                 onChange={e => setImportText(e.target.value)}
-                placeholder={'小学生练字字帖在线排版生成工具 | 9.9 | 百度网盘 https://pan.baidu.com/s/xxx 提取码 8888 | https://example.com/cover.jpg\n垃圾分类识别小程序前端练习参考 | 6.8 | 夸克网盘 https://pan.quark.cn/s/xxx'}
+                placeholder={'小学生练字字帖在线排版生成工具 | 9.9 | 百度网盘 https://pan.baidu.com/s/xxx 提取码 8888\n垃圾分类识别小程序前端练习参考 | 6.8 | 夸克网盘 https://pan.quark.cn/s/xxx'}
               />
               {parsed.length > 0 && (
                 <div className="max-h-40 overflow-y-auto rounded-md border border-gray-200 bg-gray-50 p-2.5">
@@ -440,7 +581,8 @@ const PublishCenter: React.FC = () => {
             <div className="modal-footer flex justify-end gap-2">
               <button type="button" onClick={() => setShowImportModal(false)} className="ios-btn-secondary rounded-md px-4 py-2 text-sm">取消</button>
               <button type="button" onClick={handleImport} disabled={importing || parsed.length === 0} className="ios-btn-primary flex items-center gap-2 rounded-md px-4 py-2 text-sm disabled:opacity-50">
-                {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}导入 {parsed.length} 条货盘
+                {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileUp className="h-4 w-4" />}
+                {autoPrepareOnImport ? `提交 ${parsed.length} 条并自动生成入池` : `原样导入 ${parsed.length} 条`}
               </button>
             </div>
           </div>

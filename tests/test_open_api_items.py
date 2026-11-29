@@ -221,6 +221,48 @@ class OpenApiTests(unittest.TestCase):
         in_window_again = asyncio.run(self.sched.tick(now=datetime(2026, 11, 28, 14, 0)))
         self.assertNotIn("acc1", in_window_again)
 
+    def test_batch_import_auto_pregenerates_pool_and_scheduler_publishes_prepared_assets(self):
+        imp = self.client.post("/api/v1/open/catalog/import", headers=self.h, json={
+            "cookie_id": "acc1",
+            "auto_prepare": True,
+            "pipeline": {
+                "title_mode": "template",
+                "description_mode": "template",
+                "cover_mode": "template_card",
+                "card_theme": "warm_paper",
+            },
+            "items": [
+                {"raw_title": "字帖前端排版工程", "price": 9.9, "delivery_content": "百度网盘 https://pan.baidu.com/s/test 提取码 6666"},
+                {"raw_title": "垃圾分类小程序参考", "price": 6.8, "delivery_content": "夸克网盘 https://pan.quark.cn/s/test"},
+            ],
+        })
+        self.assertEqual(imp.status_code, 200, imp.text)
+        pool = self.client.get("/api/v1/open/catalog?cookie_id=acc1", headers=self.h).json()["data"]
+        self.assertEqual(len(pool), 2)
+        self.assertEqual(pool[0]["status"], "ready")
+        self.assertTrue(pool[0]["prepared_title"].endswith("学习参考资料"))
+        self.assertIn("不支持无理由退换", pool[0]["prepared_description"])
+        self.assertTrue(pool[0]["has_prepared_cover"])
+
+        # 开启每日定时限额 1 件后，调度器直接采用池中已预制好的标题/描述/封面自动上架并绑定发货
+        self.sched.save_config({
+            "accounts": {
+                "acc1": {
+                    "enabled": True,
+                    "daily_quota": 1,
+                    "window_start": "09:00",
+                    "window_end": "23:00",
+                    "min_gap_minutes": 1,
+                }
+            }
+        })
+        import asyncio
+        rep = asyncio.run(self.sched.tick(now=datetime(2026, 11, 29, 11, 0)))
+        self.assertEqual(rep["acc1"]["item_id"], "9001")
+        self.assertEqual(self.svc.published[0]["title"], pool[0]["prepared_title"])
+        pool_after = self.client.get("/api/v1/open/catalog?cookie_id=acc1", headers=self.h).json()["data"]
+        self.assertEqual([x["status"] for x in pool_after], ["published", "ready"])
+
     def test_openapi_schema_contains_all_routes_and_typed_models(self):
         schema = self.client.get("/openapi.json").json()
         paths = schema["paths"]

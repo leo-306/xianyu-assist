@@ -14,6 +14,7 @@ from app.services.open_api_store import OpenApiStore
 from app.services.pre_publish_pipeline import PipelineResult, PrePublishPipelineConfig, run_pipeline
 
 CAPTURED_PAYLOAD = os.path.join("data", "captured_publish_payload.json")
+PREPARED_COVER_DIR = os.path.join("data", "prepared_covers")
 
 
 def resolve_pipeline_config(
@@ -121,7 +122,11 @@ async def create_item(
             cookie_id, req.get("title") or res.final_title, float(req.get("price") or 0),
             (req.get("delivery_bind") or {}).get("content", "") if req.get("delivery_bind") else "",
             (req.get("images") or [""])[0], req.get("description") or "", req.get("profile_id"),
-            res.compliance["risk_level"], "ready")
+            res.compliance["risk_level"], "ready", pipeline=req.get("pipeline"))
+        cover_path = save_prepared_cover(entry_id, res.cover_image_bytes) if res.cover_image_bytes else ""
+        store.save_catalog_prepared(
+            entry_id, res.final_title, res.final_description, cover_path, res.compliance["risk_level"], "ready"
+        )
         return {"item_id": None, "listing_status": "draft", "catalog_id": entry_id,
                 "final_title": res.final_title, "final_description": res.final_description,
                 "uploaded_images": [], "compliance": res.compliance, "warnings": res.warnings}
@@ -155,3 +160,120 @@ async def create_item(
             logger.error(f"商品 {published['item_id']} 已发布但绑定发货失败: {exc}")
             out["warnings"].append(f"商品已发布，但绑定自动发货失败: {exc}")
     return out
+
+
+def save_prepared_cover(entry_id: int, cover_bytes: bytes) -> str:
+    os.makedirs(PREPARED_COVER_DIR, exist_ok=True)
+    path = os.path.join(PREPARED_COVER_DIR, f"cat_{entry_id}.jpg")
+    with open(path, "wb") as f:
+        f.write(cover_bytes)
+    return path
+
+
+async def pregenerate_catalog_entry(
+    store: OpenApiStore,
+    db,
+    entry_id: int,
+    override_profile_id: Optional[int] = None,
+    override_pipeline: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """对单条货盘执行上架前流水线（生成标题、描述、封面图）并固化存入待发池。"""
+    from app.services.pre_publish_pipeline import ComplianceRejectedError
+
+    e = store.get_catalog_entry(entry_id)
+    if not e:
+        raise ValidationFailure(f"货盘条目 {entry_id} 不存在")
+    prof_id = override_profile_id if override_profile_id is not None else e.get("profile_id")
+    pipe = override_pipeline if override_pipeline is not None else e.get("pipeline")
+    try:
+        res = await prepare_item(store, db, {
+            "cookie_id": e["cookie_id"],
+            "title": e["raw_title"],
+            "description": e.get("description") or "",
+            "images": [e["image_url"]] if e.get("image_url") else [],
+            "profile_id": prof_id,
+            "pipeline": pipe,
+        })
+    except ComplianceRejectedError as exc:
+        store.update_catalog_status(entry_id, "blocked", error=str(exc))
+        raise
+    except Exception as exc:
+        store.update_catalog_status(entry_id, "failed", error=f"预生成失败: {exc}")
+        raise
+
+    cover_path = e.get("prepared_cover_path") or ""
+    if res.cover_image_bytes:
+        cover_path = save_prepared_cover(entry_id, res.cover_image_bytes)
+    store.save_catalog_prepared(
+        entry_id,
+        res.final_title,
+        res.final_description,
+        cover_path,
+        res.compliance["risk_level"],
+        "ready",
+    )
+    return {
+        "entry_id": entry_id,
+        "prepared_title": res.final_title,
+        "prepared_description": res.final_description,
+        "prepared_cover_path": cover_path,
+        "compliance": res.compliance,
+        "warnings": res.warnings,
+    }
+
+
+async def publish_prepared_catalog_entry(
+    lifecycle: XianyuItemLifecycleService,
+    store: OpenApiStore,
+    db,
+    entry: Dict[str, Any],
+    fallback_profile_id: Optional[int] = None,
+    override_pipeline: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """发布池中单条货盘：若已提前预制好标题/正文/封面图且未显式覆盖流水线，则直接零延迟采用预制成果上架。"""
+    has_prepared = bool(entry.get("prepared_title")) and override_pipeline is None
+    if has_prepared:
+        images: List[str] = []
+        cover_path = entry.get("prepared_cover_path") or ""
+        if cover_path and os.path.isfile(cover_path):
+            images.append(cover_path)
+        if entry.get("image_url"):
+            images.append(entry["image_url"])
+        # 若既无本地预制封面也无外部原图，则自动补渲染一张模板卡片兜底
+        inline_pipe: Dict[str, Any] = {
+            "compliance_mode": "strict",
+            "title_mode": "raw",
+            "description_mode": "raw",
+            "cover_mode": "provided" if images else "template_card",
+        }
+        req = {
+            "cookie_id": entry["cookie_id"],
+            "publish_immediately": True,
+            "title": entry["prepared_title"],
+            "description": entry.get("prepared_description") or entry["prepared_title"],
+            "price": entry["price"],
+            "images": images,
+            "profile_id": None,
+            "pipeline": inline_pipe,
+            "delivery_bind": {
+                "enabled": bool(entry.get("delivery_content")),
+                "content": entry.get("delivery_content") or "",
+            },
+        }
+        return await create_item(lifecycle, store, db, req)
+
+    req = {
+        "cookie_id": entry["cookie_id"],
+        "publish_immediately": True,
+        "title": entry["raw_title"],
+        "description": entry.get("description") or "",
+        "price": entry["price"],
+        "images": [entry["image_url"]] if entry.get("image_url") else [],
+        "profile_id": entry.get("profile_id") or fallback_profile_id,
+        "pipeline": override_pipeline or entry.get("pipeline"),
+        "delivery_bind": {
+            "enabled": bool(entry.get("delivery_content")),
+            "content": entry.get("delivery_content") or "",
+        },
+    }
+    return await create_item(lifecycle, store, db, req)

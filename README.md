@@ -1,16 +1,35 @@
-# 闲鱼智控（闲鱼超级管家）
+# xianyu-assist（闲鱼超级管家 · 智能铺货与 OpenAPI 增强版）
 
-面向闲鱼卖家的账号、商品、订单、消息、自动回复与自动发货一体化管理系统。
-*一款能让你的想法'变现'的强大作品* 
-### 推荐使用云端版（GPT6自动过滑块+人工巡检）
-云端saas版本：https://xy.corleom.com/
-**本项目征集PR、功能更新，任何一个提交PR的作者会在未来获得顶配模型token奖励**
+> **开源致谢与 Fork 声明**
+>
+> 本仓库（[`leo-306/xianyu-assist`](https://github.com/leo-306/xianyu-assist)）**Fork 自开源项目 [`23Star/xianyu-super-butler`](https://github.com/23Star/xianyu-super-butler)**（其早期版本基于 [`zhinianboke/xianyu-auto-reply`](https://github.com/zhinianboke/xianyu-auto-reply) 重构演进），严格遵循上游相同的 **[GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE)** 开源协议。感谢上游作者及社区贡献者的杰出工作！
 
-[![GitHub Stars](https://img.shields.io/github/stars/23Star/xianyu-super-butler?style=flat&logo=github&color=f5b301)](https://github.com/23Star/xianyu-super-butler/stargazers)
-[![Version](https://img.shields.io/badge/Version-3.3.0-52c41a)](https://github.com/23Star/xianyu-super-butler/releases)
+面向闲鱼卖家的账号、商品、订单、消息、自动回复、自动发货与**全自动预生成铺货调度**一体化管理系统。
+
+[![Upstream Repo](https://img.shields.io/badge/Forked%20from-23Star%2Fxianyu--super--butler-f5b301?style=flat&logo=github)](https://github.com/23Star/xianyu-super-butler)
 [![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![React](https://img.shields.io/badge/React-19-149ECA?logo=react&logoColor=white)](https://react.dev/)
 [![License](https://img.shields.io/badge/License-AGPL--3.0-222222)](LICENSE)
+
+---
+
+## 本分支（`xianyu-assist`）二次开发新增特性
+
+在完整保留上游多账号托管、AI 客服议价、自动卡密发货与买家互动能力的基础上，本分支重点构建了**对外标准 OpenAPI** 与**「批量上传自动预生成入池 $\rightarrow$ 每日定时限额错峰自动上架」**全链路闭环（详见 [docs/OPENAPI_AND_PIPELINE_SPEC.md](docs/OPENAPI_AND_PIPELINE_SPEC.md)）：
+
+1. **标准 RESTful OpenAPI（`/api/v1/open/*`）**：
+   - 支持静态密钥（`X-API-Key: xyb_sk_...` / `Bearer xyb_sk_...`）与后台管理员 JWT 双兼容鉴权，方便外部 AI Agent、MCP Server、CLI 脚本或 n8n 直接调用。
+   - 完整覆盖：**创建并发布商品**、**批量上传入池预生成**、**商品下架（`v2.0`）**、**重新上架（`editDetail + edit(itemStatus="0")`）**、**商品编辑**、**商品擦亮**、**Mtop 直连商品详情**以及**一站式自动发货卡密规则绑定**。
+   - 全链路接入账号级令牌桶限流、滑块风控熔断守卫（`utils.risk_control`）与 `8~20s` 随机抖动串行队列。
+2. **可插拔「上架前处理流水线」（非强制 AI，按字段独立开关）**：
+   - **合规守卫（`compliance_mode`）**：内置红/黄/绿三级违禁词检测与黄线词同义脱敏，支持后台自定义扩展词库。
+   - **标题与详情处理（`title_mode` / `description_mode`）**：独立支持 `raw`（原样直通，零 Token）、`template`（规则模板脱敏补全）与 `ai`（调用 OpenAI 兼容模型自动改写标题与种草详情）。
+   - **封面图生成（`cover_mode`）**：支持 `provided`（原图直通）、`template_card`（基于 Pillow + `Noto Sans CJK` 本地渲染知识卡片）与 `ai_card`（AI 提炼副标题与 3 条核心卖点后渲染高转化首图，内置米白书卷、极简浅灰、深色极客、清透豆绿 4 套主题）。
+3. **「批量预生成商品池 + 每日定时限额错峰自动上架」闭环**：
+   - 支持通过网页弹窗或 OpenAPI 一次性上传整批粗糙货盘（`原始标题 | 售价 | 网盘发货内容 | 可选图片URL`），后台自动批量生成最终标题、描述文案与封面图并固化存入**待发预设商品池**（随时可预览或微调）。
+   - 内置后台常驻调度器（`ShelfScheduler`），按账号配置的**每日上架限额**（如 `3~5` 件/天）、**允许时间窗**（如 `10:00-22:00`）与**最小间隔 + 随机抖动**，每天自动从待发池取件上架并绑定自动发货，同时支持滞销品自动下架或微调标题重发保鲜。
+
+---
 
 **一个人把多个闲鱼账号做成一门自动运转的生意，让你的创意自动'变现'**
 
@@ -217,7 +236,7 @@ git pull && docker compose up -d --build
 
 ## 许可与声明
 
-本项目基于 [zhinianboke/xianyu-auto-reply](https://github.com/zhinianboke/xianyu-auto-reply) 二次开发并持续维护，保留原项目核心能力，同时重构管理端、账号监听、商品同步、订单处理和发货规则。感谢原作者的开源工作。
+本仓库（[`leo-306/xianyu-assist`](https://github.com/leo-306/xianyu-assist)）Fork 自 [23Star/xianyu-super-butler](https://github.com/23Star/xianyu-super-butler)，上游项目基于 [zhinianboke/xianyu-auto-reply](https://github.com/zhinianboke/xianyu-auto-reply) 二次开发并持续维护。感谢上游所有作者与维护者的开源贡献。
 
 项目使用 [GNU Affero General Public License v3.0](LICENSE)。修改、部署或通过网络提供服务时，请遵守 AGPL-3.0 的源代码公开义务。
 

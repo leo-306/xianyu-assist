@@ -10,7 +10,7 @@ import random
 import uuid
 from typing import Any, Callable, Dict, Generic, List, Literal, Optional, TypeVar
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -614,6 +614,35 @@ def create_open_api_router(
             return err("TASK_NOT_FOUND", "任务不存在", 404)
         return ok(TaskData(**t))
 
+    @router.get(
+        "/catalog",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[List[CatalogOut]],
+        summary="查询待发预设货盘池列表（含已自动预生成的标题/正文/封面状态）",
+    )
+    @safe
+    async def open_list_catalog(
+        cookie_id: Optional[str] = Query(default=None),
+        status: Optional[str] = Query(default=None),
+    ):
+        rows = store.list_catalog(cookie_id, status)
+        return ok([CatalogOut(**{k: r.get(k) for k in CatalogOut.model_fields}) for r in rows])
+
+    @router.post(
+        "/catalog/import",
+        tags=[TAG_ITEMS],
+        response_model=Envelope[List[CatalogImportResultItem]],
+        summary="批量上传商品入池并自动后台生成标题、正文与封面图（等待每日定时限额上架）",
+    )
+    @safe
+    async def open_import_catalog(body: CatalogImportIn, background_tasks: BackgroundTasks):
+        _need_account(body.cookie_id)
+        results = _enqueue_catalog_import(store, db, body, background_tasks)
+        return ok(
+            [CatalogImportResultItem(**r) for r in results],
+            "已入池并启动后台自动预生成任务" if body.auto_prepare else "已原样入池待发",
+        )
+
     return router
 
 
@@ -633,12 +662,100 @@ class CatalogImportItem(BaseModel):
 class CatalogImportIn(BaseModel):
     cookie_id: str
     profile_id: Optional[int] = None
+    pipeline: Optional[PipelineInlineIn] = None
+    auto_prepare: bool = Field(
+        default=True, description="导入后是否自动运行流水线预生成标题、描述与封面图并固化到待发池"
+    )
     items: List[CatalogImportItem] = Field(min_length=1, max_length=500)
+
+
+class CatalogImportResultItem(BaseModel):
+    id: int
+    raw_title: str
+    status: str
+    compliance: ComplianceInfo
+
+
+class CatalogOut(BaseModel):
+    id: int
+    cookie_id: str
+    raw_title: str
+    description: str = ""
+    price: float
+    delivery_content: str = ""
+    image_url: str = ""
+    profile_id: Optional[int] = None
+    prepared_title: str = ""
+    prepared_description: str = ""
+    has_prepared_cover: bool = False
+    prepared_at: Optional[str] = None
+    compliance_level: str = "GREEN"
+    status: str = "ready"
+    item_id: Optional[str] = None
+    error: str = ""
+    created_at: str = ""
+    published_at: Optional[str] = None
 
 
 class CatalogActionIn(BaseModel):
     profile_id: Optional[int] = None
     pipeline: Optional[PipelineInlineIn] = None
+
+
+class CatalogUpdateIn(BaseModel):
+    prepared_title: str = Field(min_length=1, max_length=60)
+    prepared_description: str = ""
+    price: Optional[float] = Field(default=None, gt=0)
+
+
+async def _bg_prepare_catalog_batch(
+    store: OpenApiStore,
+    db,
+    entry_ids: List[int],
+    profile_id: Optional[int],
+    inline_pipe: Optional[Dict[str, Any]],
+) -> None:
+    for eid in entry_ids:
+        try:
+            await item_publisher.pregenerate_catalog_entry(store, db, eid, profile_id, inline_pipe)
+        except Exception:
+            # pregenerate_catalog_entry 已将条目更新为 blocked 或 failed
+            continue
+
+
+def _enqueue_catalog_import(
+    store: OpenApiStore, db, body: CatalogImportIn, background_tasks: BackgroundTasks
+) -> List[Dict[str, Any]]:
+    checker = ComplianceChecker.from_settings(db)
+    inline_pipe = body.pipeline.model_dump(exclude_unset=True) if body.pipeline else None
+    results: List[Dict[str, Any]] = []
+    to_prepare: List[int] = []
+    for it in body.items:
+        rep = checker.check(it.raw_title, it.description, mode="strict")
+        if rep.risk_level == "RED":
+            status = "blocked"
+        elif body.auto_prepare:
+            status = "preparing"
+        else:
+            status = "ready"
+        eid = store.add_catalog_entry(
+            body.cookie_id,
+            it.raw_title,
+            it.price,
+            it.delivery_content,
+            it.image_url,
+            it.description,
+            body.profile_id,
+            rep.risk_level,
+            status,
+            pipeline=inline_pipe,
+        )
+        if status == "preparing":
+            to_prepare.append(eid)
+        results.append({"id": eid, "raw_title": it.raw_title, "status": status, "compliance": rep.to_dict()})
+    if to_prepare:
+        background_tasks.add_task(_bg_prepare_catalog_batch, store, db, to_prepare, body.profile_id, inline_pipe)
+    return results
 
 
 class ComplianceWordlistIn(BaseModel):
@@ -727,27 +844,32 @@ def create_open_api_admin_router(
         return {"success": True, "items": store.list_catalog(cookie_id, status)}
 
     @router.post("/catalog/import")
-    def catalog_import(body: CatalogImportIn, _: Dict = Depends(admin)):
+    async def catalog_import(
+        body: CatalogImportIn, background_tasks: BackgroundTasks, _: Dict = Depends(admin)
+    ):
         if not db.get_cookie(body.cookie_id):
             raise HTTPException(404, "账号不存在")
-        checker = ComplianceChecker.from_settings(db)
-        results = []
-        for it in body.items:
-            rep = checker.check(it.raw_title, it.description, mode="strict")
-            status = "blocked" if rep.risk_level == "RED" else "ready"
-            eid = store.add_catalog_entry(
-                body.cookie_id,
-                it.raw_title,
-                it.price,
-                it.delivery_content,
-                it.image_url,
-                it.description,
-                body.profile_id,
-                rep.risk_level,
-                status,
-            )
-            results.append({"id": eid, "raw_title": it.raw_title, "status": status, "compliance": rep.to_dict()})
+        results = _enqueue_catalog_import(store, db, body, background_tasks)
         return {"success": True, "results": results}
+
+    @router.put("/catalog/{entry_id}")
+    def catalog_update(entry_id: int, body: CatalogUpdateIn, _: Dict = Depends(admin)):
+        if not store.update_catalog_prepared_text(entry_id, body.prepared_title, body.prepared_description, body.price):
+            raise HTTPException(404, "条目不存在")
+        return {"success": True}
+
+    @router.get("/catalog/{entry_id}/cover")
+    def catalog_cover(entry_id: int, _: Dict = Depends(admin)):
+        import os
+
+        e = store.get_catalog_entry(entry_id)
+        if not e:
+            raise HTTPException(404, "条目不存在")
+        cover_path = e.get("prepared_cover_path") or ""
+        if not cover_path or not os.path.isfile(cover_path):
+            return {"success": False, "cover_base64": None}
+        with open(cover_path, "rb") as f:
+            return {"success": True, "cover_base64": base64.b64encode(f.read()).decode()}
 
     @router.delete("/catalog/{entry_id}")
     def catalog_delete(entry_id: int, _: Dict = Depends(admin)):
@@ -761,35 +883,31 @@ def create_open_api_admin_router(
         body: Optional[CatalogActionIn] = Body(default=None),
         _: Dict = Depends(admin),
     ):
+        import os
+
         e = store.get_catalog_entry(entry_id)
         if not e:
             raise HTTPException(404, "条目不存在")
         prof_id = body.profile_id if (body and body.profile_id is not None) else e["profile_id"]
         inline_pipe = body.pipeline.model_dump(exclude_unset=True) if (body and body.pipeline) else None
         try:
-            res = await item_publisher.prepare_item(
-                store,
-                db,
-                {
-                    "cookie_id": e["cookie_id"],
-                    "title": e["raw_title"],
-                    "description": e["description"],
-                    "images": [e["image_url"]] if e["image_url"] else [],
-                    "profile_id": prof_id,
-                    "pipeline": inline_pipe,
-                },
-            )
+            gen = await item_publisher.pregenerate_catalog_entry(store, db, entry_id, prof_id, inline_pipe)
         except ComplianceRejectedError as exc:
             return {"success": False, "code": "COMPLIANCE_REJECTED", "message": str(exc), "hits": exc.report.hits}
         except Exception as exc:
             return {"success": False, "code": "PIPELINE_ERROR", "message": str(exc)}
+        cover_b64 = None
+        cpath = gen.get("prepared_cover_path") or ""
+        if cpath and os.path.isfile(cpath):
+            with open(cpath, "rb") as f:
+                cover_b64 = base64.b64encode(f.read()).decode()
         return {
             "success": True,
-            "final_title": res.final_title,
-            "final_description": res.final_description,
-            "cover_preview_base64": base64.b64encode(res.cover_image_bytes).decode() if res.cover_image_bytes else None,
-            "compliance": res.compliance,
-            "warnings": res.warnings,
+            "final_title": gen["prepared_title"],
+            "final_description": gen["prepared_description"],
+            "cover_preview_base64": cover_b64,
+            "compliance": gen["compliance"],
+            "warnings": gen["warnings"],
         }
 
     @router.post("/catalog/{entry_id}/publish")
@@ -805,19 +923,10 @@ def create_open_api_admin_router(
             raise HTTPException(409, f"当前状态 {e['status']} 不可发布")
         prof_id = body.profile_id if (body and body.profile_id is not None) else e["profile_id"]
         inline_pipe = body.pipeline.model_dump(exclude_unset=True) if (body and body.pipeline) else None
-        req = {
-            "cookie_id": e["cookie_id"],
-            "publish_immediately": True,
-            "title": e["raw_title"],
-            "description": e["description"],
-            "price": e["price"],
-            "images": [e["image_url"]] if e["image_url"] else [],
-            "profile_id": prof_id,
-            "pipeline": inline_pipe,
-            "delivery_bind": {"enabled": bool(e["delivery_content"]), "content": e["delivery_content"]},
-        }
         try:
-            out = await item_publisher.create_item(lifecycle, store, db, req)
+            out = await item_publisher.publish_prepared_catalog_entry(
+                lifecycle, store, db, e, fallback_profile_id=prof_id, override_pipeline=inline_pipe
+            )
         except (LifecycleError, ComplianceRejectedError, ValueError) as exc:
             store.update_catalog_status(entry_id, "failed", error=str(exc))
             r = _error_response(exc)

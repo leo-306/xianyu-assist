@@ -21,7 +21,7 @@ from loguru import logger
 
 from app.services.compliance_checker import ComplianceChecker
 from app.services.item_lifecycle import LifecycleError, RiskBlockedError, XianyuItemLifecycleService
-from app.services.item_publisher import create_item, resolve_pipeline_config
+from app.services.item_publisher import publish_prepared_catalog_entry, resolve_pipeline_config
 from app.services.open_api_store import OpenApiStore
 
 SETTING_KEY = "shelf_scheduler_config"
@@ -110,18 +110,10 @@ class ShelfScheduler:
         e = self._pick_ready_candidate(cookie_id, cfg)
         if not e:
             return None
-        req = {
-            "cookie_id": cookie_id,
-            "publish_immediately": True,
-            "title": e["raw_title"],
-            "description": e["description"],
-            "price": e["price"],
-            "images": [e["image_url"]] if e["image_url"] else [],
-            "profile_id": e["profile_id"] or cfg.get("profile_id"),
-            "delivery_bind": {"enabled": bool(e["delivery_content"]), "content": e["delivery_content"]},
-        }
         try:
-            out = await create_item(self.lifecycle, self.store, self.db, req)
+            out = await publish_prepared_catalog_entry(
+                self.lifecycle, self.store, self.db, e, fallback_profile_id=cfg.get("profile_id")
+            )
             self.store.update_catalog_status(e["id"], "published", out["item_id"])
             # 下次发布附加 0~600 秒随机抖动，避免固定间隔机械感
             self._next_jitter_sec[cookie_id] = random.uniform(0, 600)

@@ -59,14 +59,16 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /opt/venv /opt/venv
-COPY --from=builder /app /app
 
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH="$VIRTUAL_ENV/bin:$PATH"
 
 RUN playwright install-deps chromium && \
-    playwright install chromium && \
-    mkdir -p /app/logs /app/data /app/backups /app/static/uploads/images && \
+    playwright install chromium
+
+COPY --from=builder /app /app
+
+RUN mkdir -p /app/logs /app/data /app/backups /app/static/uploads/images && \
     chmod 777 /app/logs /app/data /app/backups /app/static/uploads /app/static/uploads/images && \
     chmod +x /app/entrypoint.sh
 

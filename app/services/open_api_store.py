@@ -57,6 +57,11 @@ class OpenApiStore:
                     delivery_content TEXT DEFAULT '',
                     image_url TEXT DEFAULT '',
                     profile_id INTEGER,
+                    pipeline_json TEXT DEFAULT '',
+                    prepared_title TEXT DEFAULT '',
+                    prepared_description TEXT DEFAULT '',
+                    prepared_cover_path TEXT DEFAULT '',
+                    prepared_at TIMESTAMP,
                     compliance_level TEXT DEFAULT 'GREEN',
                     status TEXT DEFAULT 'ready',
                     item_id TEXT,
@@ -64,6 +69,18 @@ class OpenApiStore:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     published_at TIMESTAMP)"""
             )
+            c.execute("PRAGMA table_info(product_catalog)")
+            existing_cols = {row[1] for row in c.fetchall()}
+            migrations = [
+                ("pipeline_json", "TEXT DEFAULT ''"),
+                ("prepared_title", "TEXT DEFAULT ''"),
+                ("prepared_description", "TEXT DEFAULT ''"),
+                ("prepared_cover_path", "TEXT DEFAULT ''"),
+                ("prepared_at", "TIMESTAMP"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in existing_cols:
+                    c.execute(f"ALTER TABLE product_catalog ADD COLUMN {col_name} {col_def}")
             self.db.conn.commit()
         self._ready = True
         self._seed_profiles()
@@ -202,29 +219,90 @@ class OpenApiStore:
             return c.rowcount > 0
 
     # ---------- catalog ----------
-    _CAT_COLS = ("id", "cookie_id", "raw_title", "description", "price", "delivery_content", "image_url",
-                 "profile_id", "compliance_level", "status", "item_id", "error", "created_at", "published_at")
+    _CAT_COLS = (
+        "id", "cookie_id", "raw_title", "description", "price", "delivery_content", "image_url",
+        "profile_id", "pipeline_json", "prepared_title", "prepared_description", "prepared_cover_path",
+        "prepared_at", "compliance_level", "status", "item_id", "error", "created_at", "published_at",
+    )
 
     def _cat_row(self, r) -> Dict[str, Any]:
         d = dict(zip(self._CAT_COLS, r))
         d["created_at"] = str(d["created_at"] or "")
         d["published_at"] = str(d["published_at"]) if d["published_at"] else None
+        d["prepared_at"] = str(d["prepared_at"]) if d["prepared_at"] else None
+        try:
+            d["pipeline"] = json.loads(d["pipeline_json"]) if d.get("pipeline_json") else None
+        except Exception:
+            d["pipeline"] = None
+        d["has_prepared_cover"] = bool(d.get("prepared_cover_path"))
         return d
 
-    def add_catalog_entry(self, cookie_id: str, raw_title: str, price: float, delivery_content: str = "",
-                          image_url: str = "", description: str = "", profile_id: Optional[int] = None,
-                          compliance_level: str = "GREEN", status: str = "ready") -> int:
+    def add_catalog_entry(
+        self,
+        cookie_id: str,
+        raw_title: str,
+        price: float,
+        delivery_content: str = "",
+        image_url: str = "",
+        description: str = "",
+        profile_id: Optional[int] = None,
+        compliance_level: str = "GREEN",
+        status: str = "ready",
+        pipeline: Optional[Dict[str, Any]] = None,
+    ) -> int:
         self.ensure_tables()
+        pipe_str = json.dumps(pipeline, ensure_ascii=False) if pipeline else ""
         with self.db.lock:
             c = self.db.conn.cursor()
             c.execute(
                 """INSERT INTO product_catalog (cookie_id, raw_title, description, price, delivery_content,
-                   image_url, profile_id, compliance_level, status) VALUES (?,?,?,?,?,?,?,?,?)""",
+                   image_url, profile_id, pipeline_json, compliance_level, status)
+                   VALUES (?,?,?,?,?,?,?,?,?,?)""",
                 (cookie_id, raw_title, description, price, delivery_content, image_url, profile_id,
-                 compliance_level, status),
+                 pipe_str, compliance_level, status),
             )
             self.db.conn.commit()
             return c.lastrowid
+
+    def save_catalog_prepared(
+        self,
+        entry_id: int,
+        prepared_title: str,
+        prepared_description: str,
+        prepared_cover_path: str = "",
+        compliance_level: str = "GREEN",
+        status: str = "ready",
+    ) -> None:
+        self.ensure_tables()
+        with self.db.lock:
+            c = self.db.conn.cursor()
+            c.execute(
+                """UPDATE product_catalog
+                   SET prepared_title=?, prepared_description=?, prepared_cover_path=?,
+                       compliance_level=?, status=?, error='', prepared_at=CURRENT_TIMESTAMP
+                   WHERE id=?""",
+                (prepared_title, prepared_description, prepared_cover_path, compliance_level, status, entry_id),
+            )
+            self.db.conn.commit()
+
+    def update_catalog_prepared_text(
+        self, entry_id: int, prepared_title: str, prepared_description: str, price: Optional[float] = None
+    ) -> bool:
+        self.ensure_tables()
+        with self.db.lock:
+            c = self.db.conn.cursor()
+            if price is not None:
+                c.execute(
+                    "UPDATE product_catalog SET prepared_title=?, prepared_description=?, price=? WHERE id=?",
+                    (prepared_title, prepared_description, float(price), entry_id),
+                )
+            else:
+                c.execute(
+                    "UPDATE product_catalog SET prepared_title=?, prepared_description=? WHERE id=?",
+                    (prepared_title, prepared_description, entry_id),
+                )
+            self.db.conn.commit()
+            return c.rowcount > 0
 
     def list_catalog(self, cookie_id: Optional[str] = None, status: Optional[str] = None,
                      limit: int = 200) -> List[Dict[str, Any]]:

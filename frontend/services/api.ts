@@ -1589,8 +1589,12 @@ export interface CatalogEntry {
   delivery_content: string;
   image_url: string;
   profile_id: number | null;
+  prepared_title?: string;
+  prepared_description?: string;
+  has_prepared_cover?: boolean;
+  prepared_at?: string | null;
   compliance_level: 'GREEN' | 'YELLOW' | 'RED';
-  status: 'ready' | 'published' | 'failed' | 'blocked';
+  status: 'preparing' | 'ready' | 'published' | 'failed' | 'blocked';
   item_id: string | null;
   error: string;
   created_at: string;
@@ -1639,9 +1643,15 @@ export const getCatalog = (cookieId?: string, status?: string): Promise<{ succes
 export const importCatalog = (data: {
   cookie_id: string;
   profile_id?: number | null;
+  pipeline?: PipelineConfig;
+  auto_prepare?: boolean;
   items: Array<{ raw_title: string; price: number; delivery_content?: string; image_url?: string; description?: string }>;
 }): Promise<{ success: boolean; results: Array<{ id: number; raw_title: string; status: string; compliance: { risk_level: string; hits: Array<{ word: string; level: string }> } }> }> =>
   post('/api/open-api/catalog/import', data);
+export const getCatalogCover = (id: number): Promise<{ success: boolean; cover_base64: string | null }> =>
+  get(`/api/open-api/catalog/${id}/cover`);
+export const updateCatalogPrepared = (id: number, data: { prepared_title: string; prepared_description: string; price?: number }) =>
+  put(`/api/open-api/catalog/${id}`, data);
 export const deleteCatalogEntry = (id: number) => del(`/api/open-api/catalog/${id}`);
 export const previewCatalogEntry = (
   id: number,
