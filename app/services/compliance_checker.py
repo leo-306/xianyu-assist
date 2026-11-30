@@ -38,6 +38,8 @@ DEFAULT_YELLOW = [
     "网赚", "日入", "月入", "暴利", "无脑", "揭秘", "免授权", "破解", "躺赚", "副业赚钱",
     "稳赚", "日赚", "月赚", "零成本", "快速致富", "最低价", "全网最低", "绝对", "100%",
     "睡后收入", "喂饭级", "保姆级", "搞钱", "掘金", "月入过万", "月入十万",
+    # 海外敏感大模型品牌词在闲鱼虚拟类目极易触发 itemStatus=-9 静默屏蔽（误判代充/账号买卖），自动脱敏为中性技术词
+    "OpenAI", "ChatGPT", "GPT-4", "GPT4", "Claude", "Midjourney",
 ]
 DEFAULT_REPLACEMENTS: Dict[str, str] = {
     "网赚": "学习", "日入": "", "月入": "", "暴利": "", "无脑": "简单", "揭秘": "解析",
@@ -45,6 +47,8 @@ DEFAULT_REPLACEMENTS: Dict[str, str] = {
     "月赚": "", "零成本": "低成本", "快速致富": "", "最低价": "优惠", "全网最低": "优惠",
     "绝对": "", "100%": "", "睡后收入": "", "喂饭级": "详尽", "保姆级": "入门",
     "搞钱": "实操", "掘金": "实战", "月入过万": "", "月入十万": "",
+    "OpenAI": "AI大模型", "ChatGPT": "智能对话", "GPT-4": "智能模型",
+    "GPT4": "智能模型", "Claude": "智能助手", "Midjourney": "AI绘画",
 }
 
 _PURE_ASCII_RE = re.compile(r"^[A-Za-z0-9:._+-]+$")
@@ -207,5 +211,10 @@ class ComplianceChecker:
             rep = self.replacements.get(word)
             if rep is None:
                 continue
-            out = re.sub(re.escape(word), rep, out, flags=re.IGNORECASE)
+            if _PURE_ASCII_RE.match(word):
+                left = r"(?<![A-Za-z0-9])" if word[0].isalnum() else ""
+                right = r"(?![A-Za-z0-9])" if word[-1].isalnum() else ""
+                out = re.sub(f"{left}{re.escape(word)}{right}", rep, out, flags=re.IGNORECASE)
+            else:
+                out = re.sub(re.escape(word), rep, out, flags=re.IGNORECASE)
         return re.sub(r"[ \t]{2,}", " ", out).strip()

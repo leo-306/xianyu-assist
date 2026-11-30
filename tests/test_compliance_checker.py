@@ -39,6 +39,12 @@ class ComplianceCheckerTests(unittest.TestCase):
         self.assertEqual(self.c.check("小游戏撸USDT教程").risk_level, "RED")
         self.assertEqual(self.c.check("三国演义单机版一键端服务端").risk_level, "RED")
         self.assertEqual(self.c.check("最新彩虹易支付系统源码").risk_level, "RED")
+        # 海外大模型敏感品牌词触发黄线脱敏，防止闲鱼 itemStatus=-9 静默限流
+        self.assertEqual(self.c.check("OpenAI人工智能问答记录系统").risk_level, "YELLOW")
+        sanitized = self.c.sanitize("OpenAI人工智能问答记录系统与ChatGPT对话模板")
+        self.assertIn("AI大模型", sanitized)
+        self.assertIn("智能对话", sanitized)
+        self.assertEqual(self.c.check(sanitized).risk_level, "GREEN")
 
     def test_custom_wordlist_roundtrip(self):
         class StubDB:

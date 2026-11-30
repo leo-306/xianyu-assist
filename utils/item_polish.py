@@ -3,26 +3,33 @@
 擦亮会把商品重新推到搜索和推荐列表前面，是平台提供的免费曝光手段。
 卖家手动擦亮几十个商品很费时，这里做成定时任务批量执行。
 
-接口 ``mtop.taobao.idle.item.polish`` 走 H5 端签名（版本是 2.0，不是 1.0），
-每个商品每天能擦亮的次数由平台限制，重复调用会返回业务错误而非报错。
+真机协议实测结论（重要）：
+- ``mtop.taobao.idle.item.polish`` 的 ``v=2.0`` 会无脑返回 ``SUCCESS``（``{"exposure": true}``），
+  不校验当日真实擦亮额度，容易造成“假成功”；
+- 必须调用 ``v=1.0``（``/h5/mtop.taobao.idle.item.polish/1.0/``），首次真实擦亮返回 ``SUCCESS``，
+  当日已擦亮过的商品会明确返回 ``FAIL_BIZ_IDLEITEM_POLISH_AGAIN::宝贝已经擦亮过了，请刷新一下~``，
+  从而可精确区分「本次新擦亮」与「今日已擦亮（幂等成功）」。
 """
 
 import asyncio
 import json
+import random
 import time
 from typing import Any, Dict, List, Optional
 
 import aiohttp
 from loguru import logger
 
+from utils.risk_control import is_risk_control_error, registry as risk_registry
+from utils.user_agents import CHROME_UA
 from utils.xianyu_utils import generate_sign, trans_cookies
 
 
 POLISH_API = "mtop.taobao.idle.item.polish"
-POLISH_URL = f"https://h5api.m.goofish.com/h5/{POLISH_API}/2.0/"
+POLISH_VERSION = "1.0"
+POLISH_URL = f"https://h5api.m.goofish.com/h5/{POLISH_API}/{POLISH_VERSION}/"
 APP_KEY = "34839810"
-
-from utils.user_agents import CHROME_UA
+TOKEN_EXPIRED_MARKERS = ("TOKEN_EXOIRED", "TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_ILLEGAL_ACCESS")
 
 USER_AGENT = CHROME_UA
 
@@ -33,64 +40,93 @@ async def polish_item(
     item_id: str,
     timeout: int = 20,
 ) -> Dict[str, Any]:
-    """擦亮单个商品。
+    """擦亮单个商品（v1.0 真机校验版，内置令牌刷新重试）。
 
     Returns:
-        ``{"success": bool, "message": str, "cookies_str": str}``。
-        ``cookies_str`` 是合并响应后的最新 Cookie，调用方应回写。
+        ``{"success": bool, "already_polished": bool, "message": str, "cookies_str": str}``。
+        当接口返回 ``FAIL_BIZ_IDLEITEM_POLISH_AGAIN`` 时，代表该商品今日已在闲鱼完成擦亮，
+        视为幂等成功（``success=True, already_polished=True``）。
     """
     if not item_id or not cookies_str:
-        return {"success": False, "message": "缺少商品ID或Cookie", "cookies_str": cookies_str}
+        return {
+            "success": False,
+            "already_polished": False,
+            "message": "缺少商品ID或Cookie",
+            "cookies_str": cookies_str,
+        }
 
     data_val = json.dumps({"itemId": str(item_id)}, separators=(",", ":"))
-    timestamp = str(int(time.time() * 1000))
-    try:
-        token_value = trans_cookies(cookies_str).get("_m_h5_tk", "")
-    except ValueError:
-        token_value = ""
-    token = token_value.split("_")[0] if token_value else ""
+    message = "未知响应"
 
-    params = {
-        "jsv": "2.7.2",
-        "appKey": APP_KEY,
-        "t": timestamp,
-        "sign": generate_sign(timestamp, token, data_val),
-        # 该接口是 2.0，传 1.0 会报接口不存在
-        "v": "2.0",
-        "type": "originaljson",
-        "accountSite": "xianyu",
-        "dataType": "json",
-        "timeout": "20000",
-        "api": POLISH_API,
-        "sessionOption": "AutoLoginOnly",
-        "spm_cnt": "a21ybx.item.0.0",
+    for attempt in range(2):
+        timestamp = str(int(time.time() * 1000))
+        try:
+            token_value = trans_cookies(cookies_str).get("_m_h5_tk", "")
+        except ValueError:
+            token_value = ""
+        token = token_value.split("_")[0] if token_value else ""
+
+        params = {
+            "jsv": "2.7.2",
+            "appKey": APP_KEY,
+            "t": timestamp,
+            "sign": generate_sign(timestamp, token, data_val),
+            "v": POLISH_VERSION,
+            "type": "originaljson",
+            "accountSite": "xianyu",
+            "dataType": "json",
+            "timeout": "20000",
+            "api": POLISH_API,
+            "sessionOption": "AutoLoginOnly",
+            "spm_cnt": "a21ybx.item.0.0",
+        }
+        headers = {
+            "accept": "application/json",
+            "content-type": "application/x-www-form-urlencoded",
+            "origin": "https://www.goofish.com",
+            "referer": "https://www.goofish.com/",
+            "user-agent": USER_AGENT,
+            "cookie": cookies_str.replace("\n", "").replace("\r", ""),
+        }
+
+        try:
+            async with session.post(
+                POLISH_URL,
+                params=params,
+                data={"data": data_val},
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as response:
+                result = await response.json(content_type=None)
+                cookies_str = _merge_cookies(response, cookies_str)
+        except Exception as e:
+            return {
+                "success": False,
+                "already_polished": False,
+                "message": f"请求异常: {e}",
+                "cookies_str": cookies_str,
+            }
+
+        ret_list = result.get("ret", []) if isinstance(result, dict) else []
+        message = "; ".join(str(v) for v in ret_list) or "未知响应"
+        if any(m in message for m in TOKEN_EXPIRED_MARKERS) and attempt == 0:
+            continue
+
+        newly_polished = any("SUCCESS" in str(v) for v in ret_list)
+        already_polished = "IDLEITEM_POLISH_AGAIN" in message
+        return {
+            "success": newly_polished or already_polished,
+            "already_polished": already_polished,
+            "message": message,
+            "cookies_str": cookies_str,
+        }
+
+    return {
+        "success": False,
+        "already_polished": False,
+        "message": message,
+        "cookies_str": cookies_str,
     }
-    headers = {
-        "accept": "application/json",
-        "content-type": "application/x-www-form-urlencoded",
-        "origin": "https://www.goofish.com",
-        "referer": "https://www.goofish.com/",
-        "user-agent": USER_AGENT,
-        "cookie": cookies_str.replace("\n", "").replace("\r", ""),
-    }
-
-    try:
-        async with session.post(
-            POLISH_URL,
-            params=params,
-            data={"data": data_val},
-            headers=headers,
-            timeout=aiohttp.ClientTimeout(total=timeout),
-        ) as response:
-            result = await response.json(content_type=None)
-            cookies_str = _merge_cookies(response, cookies_str)
-    except Exception as e:
-        return {"success": False, "message": f"请求异常: {e}", "cookies_str": cookies_str}
-
-    ret_list = result.get("ret", []) if isinstance(result, dict) else []
-    message = "; ".join(str(v) for v in ret_list) or "未知响应"
-    success = any("SUCCESS" in str(v) for v in ret_list)
-    return {"success": success, "message": message, "cookies_str": cookies_str}
 
 
 def _merge_cookies(response, cookies_str: str) -> str:
@@ -117,64 +153,131 @@ def _merge_cookies(response, cookies_str: str) -> str:
     return "; ".join(f"{k}={v}" for k, v in current.items())
 
 
+def _persist_cookie_if_changed(db, cookie_id: str, initial: str, latest: str) -> None:
+    if not latest or latest == initial:
+        return
+    try:
+        with db.lock:
+            c = db.conn.cursor()
+            c.execute("UPDATE cookies SET value = ? WHERE id = ?", (latest, cookie_id))
+            db.conn.commit()
+    except Exception as exc:
+        logger.warning(f"【{cookie_id}】擦亮后回写 Cookie 失败: {exc}")
+
+
 async def polish_account_items(
     cookie_id: str,
     cookies_str: str,
     item_ids: Optional[List[str]] = None,
-    interval: float = 1.0,
+    interval: float = 3.5,
+    db=None,
 ) -> Dict[str, Any]:
-    """批量擦亮账号下的商品。
+    """批量擦亮账号下的在售商品（仅擦亮 listing_status='on_sale' 的商品，接入风控熔断守卫）。
 
     Args:
-        item_ids: 指定商品；为空时擦亮该账号本地商品库中的全部商品。
-        interval: 每次擦亮之间的间隔，避免触发频控。
+        item_ids: 指定商品；为空时自动筛选该账号本地商品库中状态为 ``on_sale`` 的全部在售商品。
+        interval: 每次擦亮之间的基准间隔（自动附加随机抖动），避免触发频控。
 
     Returns:
-        ``{"total", "success", "failed", "details", "cookies_str"}``
+        ``{"total", "success", "newly_polished", "already_polished", "failed", "details", "cookies_str"}``
     """
-    from app.db_manager import db_manager
+    if db is None:
+        from app.db_manager import db_manager as db
 
+    empty = {
+        "total": 0,
+        "success": 0,
+        "newly_polished": 0,
+        "already_polished": 0,
+        "failed": 0,
+        "details": [],
+        "cookies_str": cookies_str,
+    }
     if not cookies_str:
-        return {"total": 0, "success": 0, "failed": 0, "details": [], "cookies_str": cookies_str}
+        return empty
+
+    guard = risk_registry.get(cookie_id)
+    if guard.is_blocked:
+        logger.warning(f"【{cookie_id}】风控冷却中（剩余 {guard.remaining_seconds:.0f}s），跳过商品擦亮")
+        return {**empty, "aborted_by_risk": True}
 
     if item_ids is None:
-        items = db_manager.get_items_by_cookie(cookie_id) or []
-        item_ids = [str(i.get("item_id")) for i in items if i.get("item_id")]
+        items = db.get_items_by_cookie(cookie_id) or []
+        item_ids = [
+            str(i.get("item_id"))
+            for i in items
+            if i.get("item_id") and str(i.get("listing_status") or "on_sale") == "on_sale"
+        ]
 
     if not item_ids:
-        logger.info(f"【{cookie_id}】没有可擦亮的商品")
-        return {"total": 0, "success": 0, "failed": 0, "details": [], "cookies_str": cookies_str}
+        logger.info(f"【{cookie_id}】没有处于在售状态的可擦亮商品")
+        return empty
 
-    success = 0
+    initial_cookies = cookies_str
+    newly_polished = 0
+    already_polished = 0
     failed = 0
     details: List[Dict[str, Any]] = []
+    aborted_by_risk = False
 
     async with aiohttp.ClientSession() as session:
         for index, item_id in enumerate(item_ids):
+            if guard.is_blocked:
+                aborted_by_risk = True
+                break
+            await guard.acquire()
             result = await polish_item(session, cookies_str, item_id)
             cookies_str = result["cookies_str"]
+            msg = result["message"]
+
+            if is_risk_control_error(msg):
+                guard.trip(msg)
+                failed += 1
+                aborted_by_risk = True
+                details.append({
+                    "item_id": item_id,
+                    "success": False,
+                    "already_polished": False,
+                    "message": msg,
+                })
+                logger.warning(f"【{cookie_id}】擦亮商品 {item_id} 触发平台风控，立即熔断停止队列: {msg}")
+                break
 
             if result["success"]:
-                success += 1
+                guard.reset()
+                if result.get("already_polished"):
+                    already_polished += 1
+                else:
+                    newly_polished += 1
             else:
                 failed += 1
             details.append({
                 "item_id": item_id,
                 "success": result["success"],
-                "message": result["message"],
+                "already_polished": bool(result.get("already_polished")),
+                "message": msg,
             })
 
-            # 平台对擦亮有频控，逐个之间留间隔
+            # 平台对擦亮有频控，逐个之间留随机抖动间隔
             if interval and index < len(item_ids) - 1:
-                await asyncio.sleep(interval)
+                sleep_sec = random.uniform(max(0.5, interval * 0.8), interval * 1.35) if interval >= 1.0 else interval
+                await asyncio.sleep(sleep_sec)
 
+    _persist_cookie_if_changed(db, cookie_id, initial_cookies, cookies_str)
+    success = newly_polished + already_polished
     logger.info(
-        f"【{cookie_id}】商品擦亮完成: 共 {len(item_ids)} 个，成功 {success}，失败 {failed}"
+        f"【{cookie_id}】商品擦亮完成: 共 {len(item_ids)} 个在售商品，"
+        f"新擦亮 {newly_polished}，今日已擦亮 {already_polished}，失败 {failed}"
     )
-    return {
+    out = {
         "total": len(item_ids),
         "success": success,
+        "newly_polished": newly_polished,
+        "already_polished": already_polished,
         "failed": failed,
         "details": details,
         "cookies_str": cookies_str,
     }
+    if aborted_by_risk:
+        out["aborted_by_risk"] = True
+    return out

@@ -948,6 +948,14 @@ const ItemList: React.FC = () => {
                                 已下架
                               </span>
                             )}
+                            {item.listing_status === 'audit_blocked' && (
+                              <span
+                                className="status-badge shrink-0 bg-red-100 text-red-700"
+                                title="闲鱼返回 itemStatus=-9（疑似触发敏感词静默屏蔽，无公开搜索曝光，建议改名重发或下架）"
+                              >
+                                限流屏蔽(-9)
+                              </span>
+                            )}
                             <span className={`status-badge shrink-0 ${statusClass}`}>
                               {statusText}
                             </span>

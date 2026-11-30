@@ -36,13 +36,17 @@ from app.services.item_publisher import (
 from app.services.open_api_store import OpenApiStore
 
 SETTING_KEY = "shelf_scheduler_config"
+POLISH_STATE_KEY = "shelf_scheduler_polish_state"
 DEFAULT_ACCOUNT_CFG = {
     "enabled": False,
     "daily_quota": 3,
-    "window_start": "10:00",
+    "window_start": "08:30",
     "window_end": "22:00",
     "min_gap_minutes": 30,
+    "prioritize_low_price": False,
     "profile_id": None,
+    "polish_enabled": False,
+    "polish_times": "09:15,12:30,19:30",
     "gemini_auto_replenish": False,
     "gemini_cover_buffer": 8,
     "gemini_min_interval_minutes": 15,
@@ -58,16 +62,45 @@ def _minutes(hhmm: str) -> int:
     return int(h) * 60 + int(m)
 
 
+def _parse_polish_slots(raw_times: str) -> List[str]:
+    slots = []
+    for part in str(raw_times or "").replace("，", ",").split(","):
+        s = part.strip()
+        if len(s) == 5 and s[2] == ":" and s[:2].isdigit() and s[3:].isdigit():
+            hh, mm = int(s[:2]), int(s[3:])
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                slots.append(f"{hh:02d}:{mm:02d}")
+    return sorted(set(slots), key=_minutes)
+
+
 class ShelfScheduler:
     def __init__(self, db, store: OpenApiStore, lifecycle: XianyuItemLifecycleService):
         self.db, self.store, self.lifecycle = db, store, lifecycle
         self.last_run: Dict[str, Any] = {}
+        self.last_polish: Dict[str, Any] = self._load_polish_state()
         self._stale_checked_day: Dict[str, str] = {}
         self._next_jitter_sec: Dict[str, float] = {}
         self._gemini_lock = asyncio.Lock()
         self._gemini_backoff_until: float = 0.0
         self._last_gemini_call_at: float = 0.0
         self._task: Optional[asyncio.Task] = None
+
+    def _load_polish_state(self) -> Dict[str, Any]:
+        try:
+            raw = self.db.get_system_setting(POLISH_STATE_KEY)
+            return json.loads(raw) if raw else {}
+        except Exception:
+            return {}
+
+    def _save_polish_state(self) -> None:
+        try:
+            self.db.set_system_setting(
+                POLISH_STATE_KEY,
+                json.dumps(self.last_polish, ensure_ascii=False),
+                "黄金时段自动擦亮状态记录",
+            )
+        except Exception as exc:
+            logger.warning(f"保存擦亮状态失败: {exc}")
 
     # ---- config ----
     def get_config(self) -> Dict[str, Any]:
@@ -105,12 +138,19 @@ class ShelfScheduler:
         return True
 
     def _pick_ready_candidate(self, cookie_id: str, cfg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        """优先选取封面已彻底就绪（含 gemini_ready）的绿线条目；缓冲耗尽时回退至 gemini_pending。"""
-        candidates = self.store.list_catalog(cookie_id, "ready", limit=50)
+        """优先选取封面已彻底就绪（含 gemini_ready）的绿线条目；开启低价优先时优先破零引流款。"""
+        candidates = self.store.list_catalog(cookie_id, "ready", limit=100)
         if not candidates:
             return None
         greens = [e for e in candidates if e.get("compliance_level") == "GREEN"]
         if greens:
+            if cfg.get("prioritize_low_price"):
+                greens.sort(key=lambda e: (
+                    float(e.get("price") or 999),
+                    1 if e.get("cover_source") == "gemini_pending" else 0,
+                    int(e.get("id") or 0),
+                ))
+                return greens[0]
             for entry in greens:
                 if entry.get("cover_source") != "gemini_pending":
                     return entry
@@ -177,7 +217,9 @@ class ShelfScheduler:
         ready_cnt = self.store.count_gemini_ready(cookie_id)
         if ready_cnt >= buffer_limit:
             return None
-        nxt = self.store.next_gemini_pending_entry(cookie_id)
+        nxt = self.store.next_gemini_pending_entry(
+            cookie_id, prioritize_low_price=bool(cfg.get("prioritize_low_price"))
+        )
         if not nxt or self._gemini_lock.locked():
             return None
         async with self._gemini_lock:
@@ -259,6 +301,53 @@ class ShelfScheduler:
                 await asyncio.sleep(random.uniform(8, 20))
         return result
 
+    def due_polish_slot(self, cookie_id: str, cfg: Dict[str, Any], now: Optional[datetime] = None) -> Optional[str]:
+        """判断当前是否到达今日尚未执行的黄金擦亮时段（如 09:15 / 12:30 / 19:30）。"""
+        if not cfg.get("polish_enabled"):
+            return None
+        now = now or datetime.now()
+        cur_min = now.hour * 60 + now.minute
+        slots = _parse_polish_slots(str(cfg.get("polish_times") or "09:15,12:30,19:30"))
+        passed = [s for s in slots if _minutes(s) <= cur_min]
+        if not passed:
+            return None
+        latest_slot = passed[-1]
+        today = now.strftime("%Y-%m-%d")
+        done_slots = (self.last_polish.get(cookie_id) or {}).get("done_slots_by_day", {}).get(today, [])
+        if latest_slot in done_slots:
+            return None
+        return latest_slot
+
+    async def run_polish(
+        self, cookie_id: str, trigger: str = "manual", slot: Optional[str] = None, now: Optional[datetime] = None
+    ) -> Dict[str, Any]:
+        """执行账号在售商品擦亮（v1.0 真机校验版）并持久化最近擦亮结果。"""
+        from utils.item_polish import polish_account_items
+
+        cookies_str = self.db.get_cookie(cookie_id)
+        if not cookies_str:
+            raise AccountOfflineError(f"账号 {cookie_id} 不存在或 Cookie 为空")
+        now_dt = now or datetime.now()
+        today = now_dt.strftime("%Y-%m-%d")
+        res = await polish_account_items(cookie_id, cookies_str, db=self.db)
+        prev = self.last_polish.get(cookie_id) or {}
+        done_by_day = {today: list((prev.get("done_slots_by_day") or {}).get(today, []))}
+        if slot and slot not in done_by_day[today] and not res.get("aborted_by_risk"):
+            done_by_day[today].append(slot)
+        record = {
+            "at": now_dt.isoformat(timespec="seconds"),
+            "trigger": trigger,
+            "slot": slot,
+            "total": res.get("total", 0),
+            "newly_polished": res.get("newly_polished", 0),
+            "already_polished": res.get("already_polished", 0),
+            "failed": res.get("failed", 0),
+            "done_slots_by_day": done_by_day,
+        }
+        self.last_polish[cookie_id] = record
+        self._save_polish_state()
+        return record
+
     async def tick(self, now: Optional[datetime] = None) -> Dict[str, Any]:
         report: Dict[str, Any] = {}
         for cookie_id in list(self.get_config()["accounts"].keys()):
@@ -266,6 +355,11 @@ class ShelfScheduler:
             try:
                 if self.due_for_publish(cookie_id, cfg, now):
                     report[cookie_id] = await self.publish_next(cookie_id, cfg)
+                slot = self.due_polish_slot(cookie_id, cfg, now)
+                if slot:
+                    report[f"{cookie_id}:polish"] = await self.run_polish(
+                        cookie_id, trigger="scheduled", slot=slot, now=now
+                    )
                 if cfg["enabled"] and self.in_window(cfg, now):
                     buf_rep = await self.replenish_gemini_buffer(cookie_id, cfg, now=now)
                     if buf_rep:

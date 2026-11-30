@@ -7608,8 +7608,28 @@ class XianyuLive:
                         await self._interruptible_sleep(120)
                         continue
 
+                    # 若该账号已在铺货调度器开启「黄金时段定点擦亮」，统一由 ShelfScheduler 调度，避免双通道重复请求
+                    try:
+                        sched_raw = db_manager.get_system_setting('shelf_scheduler_config')
+                        if sched_raw:
+                            sched_acc = (json.loads(sched_raw).get('accounts') or {}).get(self.cookie_id) or {}
+                            if sched_acc.get('polish_enabled'):
+                                await self._interruptible_sleep(300)
+                                continue
+                    except Exception:
+                        pass
+
+                    # 闲鱼每日 09:00 重置擦亮额度：凌晨 00:00~09:05 不浪费擦亮次数，
+                    # 且跨过 09:05 后即便距离上次凌晨擦亮不足 interval，也立即补齐今日早高峰首轮擦亮。
+                    now_dt = datetime.now()
+                    if now_dt.hour < 9 or (now_dt.hour == 9 and now_dt.minute < 5):
+                        await self._interruptible_sleep(120)
+                        continue
+
+                    today_key = now_dt.strftime('%Y-%m-%d')
+                    morning_done = getattr(self, '_last_morning_polish_day', '') == today_key
                     current_time = time.time()
-                    if current_time - self.last_polish_time < interval:
+                    if morning_done and (current_time - self.last_polish_time < interval):
                         wait_time = min(120, interval - (current_time - self.last_polish_time))
                         await self._interruptible_sleep(wait_time)
                         continue
@@ -7634,6 +7654,7 @@ class XianyuLive:
 
                         result = await polish_account_items(self.cookie_id, self.cookies_str)
                         self.last_polish_time = current_time
+                        self._last_morning_polish_day = today_key
 
                         new_cookies = result.get('cookies_str')
                         if new_cookies and new_cookies != self.cookies_str:
@@ -7641,8 +7662,9 @@ class XianyuLive:
 
                         if result['total']:
                             logger.info(
-                                f"【{self.cookie_id}】定时擦亮完成: 共 {result['total']} 个商品，"
-                                f"成功 {result['success']}，失败 {result['failed']}"
+                                f"【{self.cookie_id}】定时擦亮完成: 共 {result['total']} 个在售商品，"
+                                f"新擦亮 {result.get('newly_polished', 0)}，"
+                                f"今日已擦亮 {result.get('already_polished', 0)}，失败 {result['failed']}"
                             )
                     except asyncio.CancelledError:
                         logger.info(f"【{self.cookie_id}】商品擦亮被取消")

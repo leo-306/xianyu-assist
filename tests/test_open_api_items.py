@@ -268,6 +268,51 @@ class OpenApiTests(unittest.TestCase):
         pool_after = self.client.get("/api/v1/open/catalog?cookie_id=acc1", headers=self.h).json()["data"]
         self.assertEqual([x["status"] for x in pool_after], ["published", "ready"])
 
+    def test_scheduler_prioritizes_low_price_and_runs_polish_slots(self):
+        from unittest.mock import patch
+
+        self.store.add_catalog_entry("acc1", "常规工程源码", 6.8, "网盘A", "https://example.com/a.jpg", "描述", None, "GREEN", "ready")
+        self.store.add_catalog_entry("acc1", "引流破零小工具", 0.99, "网盘B", "https://example.com/b.jpg", "描述", None, "GREEN", "ready")
+        self.sched.save_config({
+            "accounts": {
+                "acc1": {
+                    "enabled": True,
+                    "daily_quota": 1,
+                    "window_start": "08:30",
+                    "window_end": "22:00",
+                    "min_gap_minutes": 30,
+                    "prioritize_low_price": True,
+                    "polish_enabled": True,
+                    "polish_times": "09:15,12:30,19:30",
+                }
+            }
+        })
+
+        async def _fake_polish_account(cookie_id, cookies_str, item_ids=None, interval=3.5, db=None):
+            return {
+                "total": 2,
+                "success": 2,
+                "newly_polished": 1,
+                "already_polished": 1,
+                "failed": 0,
+                "details": [],
+                "cookies_str": cookies_str,
+            }
+
+        import asyncio
+        with patch("utils.item_polish.polish_account_items", side_effect=_fake_polish_account):
+            # 09:00 在擦亮首轮时段 09:15 之前，但已在 08:30 上新窗口内：先优先上架 ¥0.99 引流款
+            r1 = asyncio.run(self.sched.tick(now=datetime(2026, 11, 30, 9, 0)))
+            self.assertEqual(self.svc.published[0]["price"], 0.99)
+            self.assertNotIn("acc1:polish", r1)
+
+            # 09:20 跨过 09:15 时点，自动触发早高峰擦亮；09:25 同一时点不重复触发
+            r2 = asyncio.run(self.sched.tick(now=datetime(2026, 11, 30, 9, 20)))
+            self.assertEqual(r2["acc1:polish"]["slot"], "09:15")
+            self.assertEqual(r2["acc1:polish"]["newly_polished"], 1)
+            r3 = asyncio.run(self.sched.tick(now=datetime(2026, 11, 30, 9, 25)))
+            self.assertNotIn("acc1:polish", r3)
+
     def test_openapi_schema_contains_all_routes_and_typed_models(self):
         schema = self.client.get("/openapi.json").json()
         paths = schema["paths"]

@@ -316,14 +316,17 @@ class OpenApiStore:
             )
             return int(c.fetchone()[0])
 
-    def next_gemini_pending_entry(self, cookie_id: str) -> Optional[Dict[str, Any]]:
+    def next_gemini_pending_entry(
+        self, cookie_id: str, prioritize_low_price: bool = False
+    ) -> Optional[Dict[str, Any]]:
         self.ensure_tables()
+        order_clause = "ORDER BY price ASC, id ASC" if prioritize_low_price else "ORDER BY id ASC"
         with self.db.lock:
             c = self.db.conn.cursor()
             c.execute(
                 f"SELECT {', '.join(self._CAT_COLS)} FROM product_catalog "
                 "WHERE cookie_id=? AND status='ready' AND cover_source='gemini_pending' "
-                "ORDER BY id LIMIT 1",
+                f"{order_clause} LIMIT 1",
                 (cookie_id,),
             )
             r = c.fetchone()

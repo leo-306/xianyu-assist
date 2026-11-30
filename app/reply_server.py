@@ -10020,7 +10020,7 @@ async def polish_items(
         user_cookies = {cookie_id: user_cookies[cookie_id]}
 
     targets = [i.strip() for i in str(item_ids or '').split(',') if i.strip()] or None
-    summary = {'total': 0, 'success': 0, 'failed': 0, 'accounts': {}}
+    summary = {'total': 0, 'success': 0, 'newly_polished': 0, 'already_polished': 0, 'failed': 0, 'accounts': {}}
 
     for cid, cookies_str in user_cookies.items():
         if not cookies_str:
@@ -10034,22 +10034,26 @@ async def polish_items(
 
         summary['total'] += res['total']
         summary['success'] += res['success']
+        summary['newly_polished'] += res.get('newly_polished', 0)
+        summary['already_polished'] += res.get('already_polished', 0)
         summary['failed'] += res['failed']
         summary['accounts'][cid] = {
             'total': res['total'],
             'success': res['success'],
+            'newly_polished': res.get('newly_polished', 0),
+            'already_polished': res.get('already_polished', 0),
             'failed': res['failed'],
             'details': res['details'],
         }
 
-    log_with_user(
-        'info',
-        f"商品擦亮完成: 共 {summary['total']} 个，成功 {summary['success']}，失败 {summary['failed']}",
-        current_user,
+    msg = (
+        f"擦亮完成: 共 {summary['total']} 个在售商品"
+        f"（本次新擦亮 {summary['newly_polished']} 个，今日已擦亮 {summary['already_polished']} 个，失败 {summary['failed']} 个）"
     )
+    log_with_user('info', msg, current_user)
     return JSONResponse({
         'success': True,
-        'message': f"擦亮完成: 共 {summary['total']} 个，成功 {summary['success']}，失败 {summary['failed']}",
+        'message': msg,
         'summary': summary,
     })
 

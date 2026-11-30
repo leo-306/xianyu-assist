@@ -1612,7 +1612,10 @@ export interface SchedulerAccountConfig {
   window_start: string;
   window_end: string;
   min_gap_minutes: number;
+  prioritize_low_price?: boolean;
   profile_id: number | null;
+  polish_enabled?: boolean;
+  polish_times?: string;
   gemini_auto_replenish?: boolean;
   gemini_cover_buffer?: number;
   gemini_min_interval_minutes?: number;
@@ -1679,8 +1682,11 @@ export const getShelfScheduler = (): Promise<{
   accounts: Record<string, SchedulerAccountConfig>;
   configured: string[];
   last_run: Record<string, any>;
+  last_polish?: Record<string, any>;
 }> => get('/api/open-api/scheduler');
 export const saveShelfScheduler = (cookieId: string, config: SchedulerAccountConfig) =>
   put(`/api/open-api/scheduler/${encodeURIComponent(cookieId)}`, config);
 export const runShelfSchedulerTick = (): Promise<{ success: boolean; report: Record<string, any> }> =>
   post('/api/open-api/scheduler/tick', undefined, { timeout: 300000 });
+export const runSchedulerPolish = (cookieId: string): Promise<{ success: boolean; polish: Record<string, any> }> =>
+  post(`/api/open-api/scheduler/${encodeURIComponent(cookieId)}/polish`, undefined, { timeout: 180000 });

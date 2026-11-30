@@ -121,6 +121,54 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(out["listing_status"], "on_sale")
         self.assertIsNotNone(self.db.get_item_info("acc1", "888"))
 
+    async def test_remote_item_detail_marks_minus_9_as_audit_blocked(self):
+        svc = FakeService(self.db, [ok({
+            "itemDO": {
+                "title": "敏感品牌词商品",
+                "desc": "敏感品牌词商品",
+                "soldPrice": "1.99",
+                "itemStatus": -9,
+                "browseCnt": 1,
+                "wantCnt": 0,
+            }
+        })])
+        out = await svc.get_remote_item_detail("acc1", "999")
+        self.assertEqual(out["listing_status"], "audit_blocked")
+        saved = self.db.get_item_info("acc1", "999")
+        self.assertEqual(saved["listing_status"], "audit_blocked")
+
+    async def test_polish_v1_treats_polish_again_as_idempotent_and_skips_non_on_sale(self):
+        from unittest.mock import patch
+        from utils import item_polish
+
+        self.assertTrue(item_polish.POLISH_URL.endswith("/1.0/"))
+        self.db.save_item_info("acc1", "101", {"title": "在售A", "price": "0.99"})
+        self.db.save_item_info("acc1", "102", {"title": "在售B", "price": "1.99"})
+        self.db.save_item_info("acc1", "103", {"title": "被屏蔽C", "price": "1.99"})
+        with self.db.lock:
+            self.db.conn.execute("UPDATE item_info SET listing_status='audit_blocked' WHERE item_id='103'")
+            self.db.conn.commit()
+
+        fake_results = [
+            {"success": True, "already_polished": False, "message": "SUCCESS::调用成功", "cookies_str": COOKIE},
+            {
+                "success": True,
+                "already_polished": True,
+                "message": "FAIL_BIZ_IDLEITEM_POLISH_AGAIN::宝贝已经擦亮过了，请刷新一下~",
+                "cookies_str": COOKIE,
+            },
+        ]
+
+        async def _fake_polish(session, cookies_str, item_id, timeout=20):
+            return fake_results.pop(0)
+
+        with patch("utils.item_polish.polish_item", side_effect=_fake_polish):
+            res = await item_polish.polish_account_items("acc1", COOKIE, interval=0, db=self.db)
+        self.assertEqual(res["total"], 2)  # 自动跳过 audit_blocked 的 103
+        self.assertEqual(res["newly_polished"], 1)
+        self.assertEqual(res["already_polished"], 1)
+        self.assertEqual(res["failed"], 0)
+
     async def test_seller_verify_error_mapped(self):
         svc = FakeService(self.db, [({"ret": ["FAIL_BIZ_STRONG_VALID_VERIFY_INFO::未签署相关认证协议"]}, [])])
         with self.assertRaises(lc.SellerVerifyRequiredError):

@@ -46,7 +46,7 @@
 | `app/product_automation.py` | 现有商品自动化服务（目前仅有本地素材筛选和 `dry_run` 删除预演，待扩展真实发布与上下架能力） |
 | `XianyuAutoAsync.py` | 闲鱼 WebSocket 长连接保活、消息收发与在售商品列表同步（`get_all_items`） |
 | `utils/xianyu_seller_api.py` | 卖家端（`seller.goofish.com`）订单、SKU、评价、小红花 Mtop 客户端与风控熔断守卫接入 |
-| `utils/item_polish.py` | 商品擦亮接口封装（`mtop.taobao.idle.item.polish` v2.0） |
+| `utils/item_polish.py` | 商品擦亮接口封装（`mtop.taobao.idle.item.polish` **v1.0** 真机校验版，`v2.0` 不校验当日状态勿用） |
 | `utils/image_uploader.py` | 闲鱼图片 CDN 上传器（`stream-upload.goofish.com/api/upload.api`） |
 | `utils/risk_control.py` | 账号级请求限流与风控熔断冷却器（新增写接口必须接入此守卫！） |
 | `frontend/components/` | React 19 + TypeScript + Tailwind 管理端界面（构建输出至 `static/`） |
@@ -69,7 +69,10 @@
 4. **商品重新上架（`editDetail` + `edit` 组合，修复开源社区通病）**：
    * 闲鱼**不存在** `mtop.taobao.idle.item.reshelf` 或 `upshelf` 接口（实测返回 `FAIL_SYS_API_NOT_FOUNDED`）。
    * 正确的重上架流程：先调 `mtop.idle.pc.idleitem.editDetail` (v1.0) 读取完整商品 DTO $\rightarrow$ 构造提交载荷时**必须显式将 `itemStatus` 覆盖为 `"0"`**（下架态读出来是 `-2`，若原样传 `-2` 给 `mtop.idle.pc.idleitem.edit`，接口虽返回 `SUCCESS` 但商品依然停留在已下架状态！）$\rightarrow$ 调用 `mtop.idle.pc.idleitem.edit` (v1.0) 提交。
-5. **推理模型 `max_tokens` 预算陷阱**：
+5. **商品擦亮（`mtop.taobao.idle.item.polish` v1.0）与敏感词静默屏蔽（`itemStatus = -9`）**：
+   * 实测 `mtop.taobao.idle.item.polish` 的 `v=2.0` 会无脑返回 `SUCCESS`（`{"exposure": true}`），不校验当日擦亮额度；**必须使用 `v=1.0`**，当日已擦亮过的商品会返回 `FAIL_BIZ_IDLEITEM_POLISH_AGAIN::宝贝已经擦亮过了，请刷新一下~`（视为幂等成功 `already_polished=True`）。闲鱼每日 `09:00` 重置擦亮资格，严禁在 `00:00~09:05` 消耗擦亮次数。
+   * 含海外敏感大模型品牌词（如 `OpenAI`、`ChatGPT`、`Claude`）的商品在闲鱼虚拟类目会被静默置为 `itemStatus = -9`（无公开曝光），`ComplianceChecker` 已将其纳入黄线词自动脱敏替换。
+6. **推理模型 `max_tokens` 预算陷阱**：
    * `deepseek-v4.1-flash` 等带思维链（Reasoning）的模型在 `max_tokens=200` 时会将额度耗尽在思维链上，触发 `ReasoningBudgetExhausted` 导致无谓的二次重试（额外增加 8~10 秒延迟）。所有调用此类模型的默认 `max_tokens` 应设为 `>= 800`。
 
 ---

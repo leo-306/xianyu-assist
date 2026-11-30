@@ -786,10 +786,13 @@ class ComplianceWordlistIn(BaseModel):
 class SchedulerAccountCfg(BaseModel):
     enabled: bool = False
     daily_quota: int = Field(default=3, ge=1, le=20)
-    window_start: str = Field(default="10:00", pattern=r"^\d{2}:\d{2}$")
+    window_start: str = Field(default="08:30", pattern=r"^\d{2}:\d{2}$")
     window_end: str = Field(default="22:00", pattern=r"^\d{2}:\d{2}$")
     min_gap_minutes: int = Field(default=30, ge=1, le=600)
+    prioritize_low_price: bool = False
     profile_id: Optional[int] = None
+    polish_enabled: bool = False
+    polish_times: str = Field(default="09:15,12:30,19:30", max_length=80)
     gemini_auto_replenish: bool = False
     gemini_cover_buffer: int = Field(default=8, ge=0, le=50)
     gemini_min_interval_minutes: int = Field(default=15, ge=5, le=240)
@@ -969,6 +972,7 @@ def create_open_api_admin_router(
             "accounts": {cid: scheduler.account_cfg(cid) for cid in db.get_all_cookies()},
             "configured": list(cfg["accounts"].keys()),
             "last_run": scheduler.last_run,
+            "last_polish": scheduler.last_polish,
         }
 
     @router.put("/scheduler/{cookie_id}")
@@ -979,6 +983,13 @@ def create_open_api_admin_router(
         cfg["accounts"][cookie_id] = body.model_dump()
         scheduler.save_config(cfg)
         return {"success": True}
+
+    @router.post("/scheduler/{cookie_id}/polish")
+    async def scheduler_polish_now(cookie_id: str, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        rec = await scheduler.run_polish(cookie_id, trigger="manual")
+        return {"success": True, "polish": rec}
 
     @router.post("/scheduler/tick")
     async def scheduler_tick(_: Dict = Depends(admin)):

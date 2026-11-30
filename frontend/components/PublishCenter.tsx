@@ -18,6 +18,7 @@ import {
   importCatalog,
   previewCatalogEntry,
   publishCatalogEntry,
+  runSchedulerPolish,
   runShelfSchedulerTick,
   saveComplianceWordlist,
   saveShelfScheduler,
@@ -91,6 +92,8 @@ const PublishCenter: React.FC = () => {
   const [preview, setPreview] = useState<{ id: number; title: string; desc: string; cover?: string; level: string; warnings: string[] } | null>(null);
   const [sched, setSched] = useState<SchedulerAccountConfig | null>(null);
   const [schedLast, setSchedLast] = useState<Record<string, any>>({});
+  const [polishLast, setPolishLast] = useState<Record<string, any>>({});
+  const [polishingNow, setPolishingNow] = useState(false);
   const [profileName, setProfileName] = useState('');
   const [showWordlist, setShowWordlist] = useState(false);
   const [showPrompts, setShowPrompts] = useState(false);
@@ -110,6 +113,7 @@ const PublishCenter: React.FC = () => {
     const res = await getShelfScheduler();
     setSched(res.accounts[cid] || null);
     setSchedLast(res.last_run || {});
+    setPolishLast(res.last_polish || {});
   };
 
   const loadWordlist = async () => {
@@ -308,12 +312,14 @@ const PublishCenter: React.FC = () => {
   };
 
   const defaultSched: SchedulerAccountConfig = {
-    enabled: false, daily_quota: 3, window_start: '10:00', window_end: '22:00', min_gap_minutes: 30,
-    profile_id: null, gemini_auto_replenish: false, gemini_cover_buffer: 8, gemini_min_interval_minutes: 15,
+    enabled: false, daily_quota: 3, window_start: '08:30', window_end: '22:00', min_gap_minutes: 30,
+    prioritize_low_price: true, profile_id: null, polish_enabled: true, polish_times: '09:15,12:30,19:30',
+    gemini_auto_replenish: false, gemini_cover_buffer: 8, gemini_min_interval_minutes: 15,
     stale_enabled: false, stale_days: 14, stale_action: 'downshelf', stale_dry_run: true,
   };
   const s = sched || defaultSched;
   const patchSched = (patch: Partial<SchedulerAccountConfig>) => setSched({ ...s, ...patch });
+  const curPolish = polishLast[cookieId];
 
   const aiUsed = pipeline.title_mode === 'ai' || pipeline.description_mode === 'ai' || pipeline.cover_mode === 'ai_card' || pipeline.cover_mode === 'gemini_raw';
   const readyCount = catalog.filter(c => c.status === 'ready').length;
@@ -576,7 +582,7 @@ const PublishCenter: React.FC = () => {
         />
         {!cookieId ? <p className="p-4 text-sm text-gray-500">请先选择账号</p> : (
           <div className="space-y-3 p-4">
-            <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-6">
+            <div className="grid gap-3 md:grid-cols-4 xl:grid-cols-7">
               <SelectField label="自动铺货总开关" value={s.enabled ? '1' : '0'} onChange={v => patchSched({ enabled: v === '1' })} options={[['0', '关闭'], ['1', '开启（每日自动上架）']]} />
               <label className="block"><span className="field-label">每日上架限额(件)</span>
                 <input type="number" min={1} max={20} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.daily_quota} onChange={e => patchSched({ daily_quota: Number(e.target.value) })} /></label>
@@ -586,10 +592,14 @@ const PublishCenter: React.FC = () => {
                 <input type="time" className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.window_end} onChange={e => patchSched({ window_end: e.target.value })} /></label>
               <label className="block"><span className="field-label">最小错峰间隔(分钟)</span>
                 <input type="number" min={1} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.min_gap_minutes} onChange={e => patchSched({ min_gap_minutes: Number(e.target.value) })} /></label>
+              <SelectField label="出库优先级" value={s.prioritize_low_price ? '1' : '0'} onChange={v => patchSched({ prioritize_low_price: v === '1' })} options={[['0', '按入池先后顺序'], ['1', '低价引流款优先破零']]} />
               <SelectField label="未预制条目兜底预设" value={String(s.profile_id ?? '')} onChange={v => patchSched({ profile_id: v ? Number(v) : null })}
                 options={[['', '原样直通'], ...profiles.map(p => [String(p.id), p.name] as [string, string])]} />
             </div>
-            <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-7">
+            <div className="grid gap-3 md:grid-cols-3 xl:grid-cols-9">
+              <SelectField label="黄金时段自动擦亮" value={s.polish_enabled ? '1' : '0'} onChange={v => patchSched({ polish_enabled: v === '1' })} options={[['0', '关闭'], ['1', '开启（09:00重置后定点擦亮）']]} />
+              <label className="block xl:col-span-2"><span className="field-label">每日擦亮时点(逗号分隔)</span>
+                <input type="text" className="ios-input w-full rounded-md px-3 py-2 text-sm" placeholder="09:15,12:30,19:30" value={s.polish_times ?? '09:15,12:30,19:30'} onChange={e => patchSched({ polish_times: e.target.value })} /></label>
               <SelectField label="后台自动补Gemini图" value={s.gemini_auto_replenish ? '1' : '0'} onChange={v => patchSched({ gemini_auto_replenish: v === '1' })} options={[['0', '关闭（仅手动生图）'], ['1', '开启（时间窗慢速补图）']]} />
               <label className="block"><span className="field-label">Gemini缓冲水位(件)</span>
                 <input type="number" min={0} max={50} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.gemini_cover_buffer ?? 8} onChange={e => patchSched({ gemini_cover_buffer: Number(e.target.value) })} /></label>
@@ -600,11 +610,36 @@ const PublishCenter: React.FC = () => {
                 <input type="number" min={1} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.stale_days} onChange={e => patchSched({ stale_days: Number(e.target.value) })} /></label>
               <SelectField label="处理方式" value={s.stale_action} onChange={v => patchSched({ stale_action: v as any })}
                 options={[['downshelf', '仅自动下架'], ['downshelf_reshelf', '下架后重新上架'], ['reshelf_retitled', '下架微调标题后重上架']]} />
-              <SelectField label="安全模式" value={s.stale_dry_run ? '1' : '0'} onChange={v => patchSched({ stale_dry_run: v === '1' })} options={[['1', '仅预演(dry_run)'], ['0', '真实执行']]} />
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={async () => { await saveShelfScheduler(cookieId, s); notify('调度配置已保存生效', 'success'); await loadSched(); }}>保存调度配置</button>
-              <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runShelfSchedulerTick(); notify(`已触发一次调度巡检：${JSON.stringify(r.report).slice(0, 120)}`, 'info'); await loadCatalog(); }}>立即触发一次巡检</button>
+              <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runShelfSchedulerTick(); notify(`已触发一次调度巡检：${JSON.stringify(r.report).slice(0, 120)}`, 'info'); await Promise.all([loadCatalog(), loadSched()]); }}>立即触发一次巡检</button>
+              <button
+                type="button"
+                disabled={polishingNow}
+                className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3.5 py-2 text-sm text-amber-800"
+                onClick={async () => {
+                  setPolishingNow(true);
+                  try {
+                    const r = await runSchedulerPolish(cookieId);
+                    const p = r.polish || {};
+                    notify(`在售擦亮完成：新擦亮 ${p.newly_polished ?? 0} 件，今日已擦亮 ${p.already_polished ?? 0} 件，失败 ${p.failed ?? 0} 件`, 'success');
+                    await loadSched();
+                  } catch (e: any) {
+                    notify(e?.response?.data?.detail || '擦亮失败', 'error');
+                  } finally {
+                    setPolishingNow(false);
+                  }
+                }}
+              >
+                {polishingNow ? <Loader2 className="h-4 w-4 animate-spin" /> : <Sparkles className="h-4 w-4" />}
+                立即擦亮在售商品
+              </button>
+              {curPolish?.at && (
+                <span className="rounded bg-emerald-50 px-2 py-1 text-xs text-emerald-700">
+                  最近擦亮 {curPolish.at}（新擦亮 {curPolish.newly_polished ?? 0} · 今日已擦亮 {curPolish.already_polished ?? 0} · 失败 {curPolish.failed ?? 0}）
+                </span>
+              )}
               {schedLast.at && <span className="text-xs text-gray-400">上次后台巡检 {schedLast.at}</span>}
             </div>
           </div>

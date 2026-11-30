@@ -477,7 +477,13 @@ class XianyuItemLifecycleService:
         browse_cnt = int(item_do.get("browseCnt") or 0)
         want_cnt = int(item_do.get("wantCnt") or 0)
         item_status = item_do.get("itemStatus")
-        listing_status = "off_shelf" if str(item_status) in ("-2", "1", "-1") else "on_sale"
+        status_str = str(item_status) if item_status is not None else "0"
+        if status_str == "-9":
+            listing_status = "audit_blocked"
+        elif status_str in ("-2", "1", "-1") or (status_str.lstrip("-").isdigit() and int(status_str) < 0):
+            listing_status = "off_shelf"
+        else:
+            listing_status = "on_sale"
         if title or desc:
             try:
                 self.db.save_item_info(cookie_id, str(item_id), {
@@ -495,6 +501,7 @@ class XianyuItemLifecycleService:
             "description": desc,
             "price": sold_price,
             "image": first_img,
+            "item_status": item_status,
             "listing_status": listing_status,
             "browse_count": browse_cnt,
             "want_count": want_cnt,
@@ -511,7 +518,7 @@ class XianyuItemLifecycleService:
                 self._persist_cookies(cookie_id, res["cookies_str"])
             msg = res.get("message", "")
             if res.get("success"):
-                return {"already_polished": False, "message": msg}
+                return {"already_polished": bool(res.get("already_polished")), "message": msg}
             if "IDLEITEM_POLISH_AGAIN" in msg:
                 return {"already_polished": True, "message": msg}
             raise UpstreamError(msg, [msg])
