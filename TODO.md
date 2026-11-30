@@ -122,8 +122,48 @@
 
 ---
 
-## 6. 测试与交付验收要求（Definition of Done）
+## 6. 测试与交付验收要求（Phase 1 — 已全部达成）
 
-- [x] 新增单元测试覆盖：`tests/test_compliance_checker.py`、`tests/test_pre_publish_pipeline.py`、`tests/test_open_api_items.py`、`tests/test_item_lifecycle_mock.py`（Mock Mtop 校验签名、Token 过期重试及 `itemStatus="0"` 重上架载荷）。
+- [x] 新增单元测试覆盖：`tests/test_compliance_checker.py`、`tests/test_pre_publish_pipeline.py`、`tests/test_open_api_items.py`、`tests/test_item_lifecycle_mock.py`、`tests/test_gemini_cover_buffer.py`（共 45 项单测全部通过）。
 - [x] 前端构建零 TypeScript 报错（`cd frontend && npm run build`）。
 - [x] 容器重构建并健康启动（`docker compose -f docker-compose-cn.yml up -d --build`），访问 `http://localhost:8080/openapi.json` 能完整看到所有 `/api/v1/open/*` Schema。
+- [x] 修复 `mtop.taobao.idle.item.polish` **v1.0 真机校验擦亮**、黄金时段（`09:15,12:30,19:30`）定点擦亮、低价引流款优先排期（`prioritize_low_price`）及海外大模型词（`OpenAI`/`ChatGPT`/`Claude`）触发 `itemStatus=-9` 静默限流的自动脱敏与识别。
+
+---
+
+## 7. 二期能力建设待办清单（Phase 2 Roadmap）
+
+> 每一项的详细数据库表设计、Mtop 协议细节、防风控边界与单测要求已沉淀至：**[docs/PHASE2_ROADMAP_SPEC.md](./docs/PHASE2_ROADMAP_SPEC.md)**。完成某项后请在此同步勾选 `[x]`。
+
+### P1：流量监控、死链防差评与擦亮精细化（优先推进 · Batch A）
+
+- [ ] **[POL-1] 新发布未满 24h 商品的「免擦亮状态」精准识别**
+  - **目标文件**：`utils/item_polish.py`、`app/services/shelf_scheduler.py`、`frontend/components/PublishCenter.tsx`
+  - **验收标准**：识别刚发布未满 24h 商品的平台免擦亮响应（或创建时长兜底），返回 `skipped_new` 计数而不再误计入 `failed`，UI 清晰展示「新发免擦 X 件」。
+- [ ] **[MON-1] 全店商品「浏览量 / 想要数 / `-9` 暗中限流」定时采集看板与自动止损**
+  - **目标文件**：`app/services/item_metrics_monitor.py`、`app/db_manager.py`、`app/routers/open_api.py`、`frontend/components/ItemList.tsx`、`frontend/components/PublishCenter.tsx`
+  - **验收标准**：定时及手动拉取 `mtop.taobao.idle.pc.detail` 的 `browseCnt`、`wantCnt`、`itemStatus` 并落库日快照计算今日增量；新发满 90 分钟商品自动巡检，若命中 `itemStatus == -9` 自动标记 `audit_blocked` 并按开关自动下架止损。
+- [ ] **[MON-2] 自动发货网盘链接「死链 / 提取码失效」预检与定时巡检**
+  - **目标文件**：`app/services/delivery_link_checker.py`、`app/routers/open_api.py`、`frontend/components/PublishCenter.tsx`
+  - **验收标准**：免登录探测百度网盘、夸克网盘等分享链接是否失效取消（遇验证码标 `unknown` 绝不误杀），入池预检告警 + 在售死链可选自动下架防差评。
+
+### P2：询单转化率、多规格客单价与云端无人值守生图（Batch B & C）
+
+- [ ] **[CONV-1] 询单未拍买家的「单次温和自动跟进（防骚扰版）」**
+  - **目标文件**：`app/services/buyer_followup.py`、`XianyuAutoAsync.py`、`frontend/components/AIReply.tsx`（或 `Settings.tsx`）
+  - **验收标准**：仅在白天免打扰窗口（`09:00~22:30`）、买家咨询后 `20~90 分钟` 未下单且无拒绝词时触发，同一 `chat_id` 7 天内严格最多发送 1 次，落表防重。
+- [ ] **[IMG-1] 纯云端生图 API 可选通道（脱离宿主机 Chrome 插件依赖）**
+  - **目标文件**：`app/services/cloud_image_client.py`、`app/services/cover_generator.py`、`frontend/components/PublishCenter.tsx`
+  - **验收标准**：新增 `cover_mode = "cloud_image"`，支持 OpenAI Images 兼容接口（Flux / Kolors / GPT-Image）与 Gemini REST 接口直连生图，失败无缝降级本地卡片。
+- [ ] **[SKU-1] 多规格 SKU 发布支持（「¥0.99 引流档 + ¥4.99+ 完整档」同链接双档）**
+  - **目标文件**：`app/services/item_lifecycle.py`、`app/services/item_publisher.py`、`app/routers/open_api.py`
+  - **验收标准**：实测对齐闲鱼电子资料类目多规格发布载荷，支持同商品配置 2~N 个价格规格并按买家所拍规格匹配不同自动发货内容。
+
+### P3：主动运维告警与滞销重发闭环（Batch A / B）
+
+- [ ] **[ALERT-1] 核心异常主动手机推送告警（复用 `notification_channels`）**
+  - **目标文件**：`app/services/ops_notifier.py`、`app/services/shelf_scheduler.py`
+  - **验收标准**：当发生 Cookie 掉线、滑块风控熔断、`itemStatus=-9` 限流下架或网盘死链时，自动通过已配置的飞书/企微/Bark 渠道推送告警（带 4 小时同类防刷屏冷却）。
+- [ ] **[REL-1] 滞销品「彻底下架旧 ID + 换新标题/新封面重发全新商品 ID」**
+  - **目标文件**：`app/services/shelf_scheduler.py`、`frontend/components/PublishCenter.tsx`
+  - **验收标准**：`stale_action` 新增 `"republish_fresh"`，满 N 天无单无咨询商品下架旧链接后，自动切换封面风格与微调标题发布全新 `item_id`、迁移绑定原网盘发货规则，并计入当日 `daily_quota` 配额。
