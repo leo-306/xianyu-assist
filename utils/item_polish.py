@@ -15,12 +15,13 @@ import asyncio
 import json
 import random
 import time
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import aiohttp
 from loguru import logger
 
-from utils.risk_control import is_risk_control_error, registry as risk_registry
+from utils.risk_control import RiskControlBlocked, guarded_call, is_risk_control_error
 from utils.user_agents import CHROME_UA
 from utils.xianyu_utils import generate_sign, trans_cookies
 
@@ -32,6 +33,23 @@ APP_KEY = "34839810"
 TOKEN_EXPIRED_MARKERS = ("TOKEN_EXOIRED", "TOKEN_EXPIRED", "FAIL_SYS_TOKEN_EMPTY", "FAIL_SYS_ILLEGAL_ACCESS")
 
 USER_AGENT = CHROME_UA
+
+
+def is_new_item_skip(message: str, created_at: Optional[str] = None) -> bool:
+    if "FAIL_BIZ_IDLEITEM_POLISH" not in message or is_risk_control_error(message):
+        return False
+    if "IDLEITEM_POLISH_AGAIN" in message:
+        return False
+    if any(mark in message for mark in ("新发布", "24小时", "24 小时", "无需擦亮")):
+        return True
+    if "暂时无法擦亮" not in message or not created_at:
+        return False
+    try:
+        published = datetime.fromisoformat(str(created_at))
+        published = published if published.tzinfo else published.replace(tzinfo=timezone.utc)
+        return 0 <= (datetime.now(timezone.utc) - published).total_seconds() < 86400
+    except ValueError:
+        return False
 
 
 async def polish_item(
@@ -51,6 +69,7 @@ async def polish_item(
         return {
             "success": False,
             "already_polished": False,
+            "skipped_new": False,
             "message": "缺少商品ID或Cookie",
             "cookies_str": cookies_str,
         }
@@ -97,12 +116,13 @@ async def polish_item(
                 headers=headers,
                 timeout=aiohttp.ClientTimeout(total=timeout),
             ) as response:
-                result = await response.json(content_type=None)
                 cookies_str = _merge_cookies(response, cookies_str)
+                result = await response.json(content_type=None)
         except Exception as e:
             return {
                 "success": False,
                 "already_polished": False,
+                "skipped_new": False,
                 "message": f"请求异常: {e}",
                 "cookies_str": cookies_str,
             }
@@ -117,6 +137,7 @@ async def polish_item(
         return {
             "success": newly_polished or already_polished,
             "already_polished": already_polished,
+            "skipped_new": not (newly_polished or already_polished) and is_new_item_skip(message),
             "message": message,
             "cookies_str": cookies_str,
         }
@@ -124,6 +145,7 @@ async def polish_item(
     return {
         "success": False,
         "already_polished": False,
+        "skipped_new": False,
         "message": message,
         "cookies_str": cookies_str,
     }
@@ -169,7 +191,7 @@ async def polish_account_items(
     cookie_id: str,
     cookies_str: str,
     item_ids: Optional[List[str]] = None,
-    interval: float = 3.5,
+    interval: float = 10,
     db=None,
 ) -> Dict[str, Any]:
     """批量擦亮账号下的在售商品（仅擦亮 listing_status='on_sale' 的商品，接入风控熔断守卫）。
@@ -189,6 +211,7 @@ async def polish_account_items(
         "success": 0,
         "newly_polished": 0,
         "already_polished": 0,
+        "skipped_new": 0,
         "failed": 0,
         "details": [],
         "cookies_str": cookies_str,
@@ -196,13 +219,9 @@ async def polish_account_items(
     if not cookies_str:
         return empty
 
-    guard = risk_registry.get(cookie_id)
-    if guard.is_blocked:
-        logger.warning(f"【{cookie_id}】风控冷却中（剩余 {guard.remaining_seconds:.0f}s），跳过商品擦亮")
-        return {**empty, "aborted_by_risk": True}
-
+    items = db.get_items_by_cookie(cookie_id) or []
+    created_at = {str(i["item_id"]): i.get("published_at") or i.get("created_at") for i in items}
     if item_ids is None:
-        items = db.get_items_by_cookie(cookie_id) or []
         item_ids = [
             str(i.get("item_id"))
             for i in items
@@ -213,71 +232,91 @@ async def polish_account_items(
         logger.info(f"【{cookie_id}】没有处于在售状态的可擦亮商品")
         return empty
 
-    initial_cookies = cookies_str
     newly_polished = 0
     already_polished = 0
+    skipped_new = 0
     failed = 0
     details: List[Dict[str, Any]] = []
     aborted_by_risk = False
+    aborted_by_offline = False
 
     async with aiohttp.ClientSession() as session:
         for index, item_id in enumerate(item_ids):
-            if guard.is_blocked:
+            async def call_polish():
+                nonlocal cookies_str
+                latest = db.get_cookie(cookie_id) or cookies_str
+                result = await polish_item(session, latest, item_id)
+                cookies_str = result["cookies_str"]
+                _persist_cookie_if_changed(db, cookie_id, latest, cookies_str)
+                message = result["message"]
+                if is_risk_control_error(message):
+                    raise RuntimeError(message)
+                return result
+
+            try:
+                result = await guarded_call(cookie_id, call_polish)
+            except RiskControlBlocked:
                 aborted_by_risk = True
                 break
-            await guard.acquire()
-            result = await polish_item(session, cookies_str, item_id)
-            cookies_str = result["cookies_str"]
-            msg = result["message"]
-
-            if is_risk_control_error(msg):
-                guard.trip(msg)
+            except RuntimeError as exc:
+                if not is_risk_control_error(exc):
+                    raise
                 failed += 1
                 aborted_by_risk = True
                 details.append({
                     "item_id": item_id,
                     "success": False,
                     "already_polished": False,
-                    "message": msg,
+                    "skipped_new": False,
+                    "message": str(exc),
                 })
-                logger.warning(f"【{cookie_id}】擦亮商品 {item_id} 触发平台风控，立即熔断停止队列: {msg}")
                 break
 
+            msg = result["message"]
+            skip = not result["success"] and (result.get("skipped_new") or is_new_item_skip(msg, created_at.get(item_id)))
             if result["success"]:
-                guard.reset()
                 if result.get("already_polished"):
                     already_polished += 1
                 else:
                     newly_polished += 1
+            elif skip:
+                skipped_new += 1
+                logger.info(f"【{cookie_id}】商品 {item_id} 新发免擦亮: {msg}")
             else:
                 failed += 1
             details.append({
                 "item_id": item_id,
                 "success": result["success"],
                 "already_polished": bool(result.get("already_polished")),
+                "skipped_new": bool(skip),
                 "message": msg,
             })
+            if "SESSION_EXPIRED" in msg or ("LOGIN" in msg.upper() and "FAIL_SYS" in msg):
+                aborted_by_offline = True
+                break
 
             # 平台对擦亮有频控，逐个之间留随机抖动间隔
             if interval and index < len(item_ids) - 1:
                 sleep_sec = random.uniform(max(0.5, interval * 0.8), interval * 1.35) if interval >= 1.0 else interval
                 await asyncio.sleep(sleep_sec)
 
-    _persist_cookie_if_changed(db, cookie_id, initial_cookies, cookies_str)
     success = newly_polished + already_polished
     logger.info(
         f"【{cookie_id}】商品擦亮完成: 共 {len(item_ids)} 个在售商品，"
-        f"新擦亮 {newly_polished}，今日已擦亮 {already_polished}，失败 {failed}"
+        f"新擦亮 {newly_polished}，今日已擦亮 {already_polished}，新发免擦 {skipped_new}，失败 {failed}"
     )
     out = {
         "total": len(item_ids),
         "success": success,
         "newly_polished": newly_polished,
         "already_polished": already_polished,
+        "skipped_new": skipped_new,
         "failed": failed,
         "details": details,
         "cookies_str": cookies_str,
     }
     if aborted_by_risk:
         out["aborted_by_risk"] = True
+    if aborted_by_offline:
+        out["aborted_by_offline"] = True
     return out

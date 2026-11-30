@@ -10,6 +10,7 @@ import {
   deletePublishProfile,
   getAccountDetails,
   getCatalog,
+  getDeliveryLinkStatuses,
   getCatalogCover,
   getComplianceWordlist,
   getGeminiBridgeStatus,
@@ -84,9 +85,11 @@ const PublishCenter: React.FC = () => {
   const [profileId, setProfileId] = useState<number | null>(null);
   const [pipeline, setPipeline] = useState<PipelineConfig>(DEFAULT_PIPELINE);
   const [catalog, setCatalog] = useState<CatalogEntry[]>([]);
+  const [deliveryStatuses, setDeliveryStatuses] = useState<Record<string, string>>({});
   const [showImportModal, setShowImportModal] = useState(false);
   const [importText, setImportText] = useState('');
   const [autoPrepareOnImport, setAutoPrepareOnImport] = useState(true);
+  const [checkLinksOnImport, setCheckLinksOnImport] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<{ id: number; title: string; desc: string; cover?: string; level: string; warnings: string[] } | null>(null);
@@ -106,6 +109,10 @@ const PublishCenter: React.FC = () => {
   const loadCatalog = async (cid = cookieId) => {
     const res = await getCatalog(cid || undefined);
     setCatalog(res.items || []);
+    if (cid) {
+      const links = await getDeliveryLinkStatuses(cid);
+      setDeliveryStatuses(Object.fromEntries(links.items.map(item => [item.item_id, item.status])));
+    }
   };
 
   const loadSched = async (cid = cookieId) => {
@@ -203,13 +210,15 @@ const PublishCenter: React.FC = () => {
         profile_id: profileId,
         pipeline,
         auto_prepare: autoPrepareOnImport,
+        check_delivery_links: checkLinksOnImport,
         items: valid.map(({ level: _l, ...rest }) => rest),
       });
       const blocked = res.results.filter(r => r.status === 'blocked').length;
+      const deadLinks = res.results.filter(r => r.delivery_check?.status === 'dead').length;
       const msg = autoPrepareOnImport
         ? `已提交 ${res.results.length} 条入池，后台正在自动生成标题/描述/封面图（红线拦截 ${blocked} 条）`
         : `已原样导入 ${res.results.length} 条（红线拦截 ${blocked} 条）`;
-      notify(msg, blocked ? 'warning' : 'success');
+      notify(`${msg}${checkLinksOnImport ? `，检测到明确死链 ${deadLinks} 条` : ''}`, blocked || deadLinks ? 'warning' : 'success');
       setImportText('');
       setShowImportModal(false);
       await loadCatalog();
@@ -316,6 +325,9 @@ const PublishCenter: React.FC = () => {
     prioritize_low_price: true, profile_id: null, polish_enabled: true, polish_times: '09:15,12:30,19:30',
     gemini_auto_replenish: false, gemini_cover_buffer: 8, gemini_min_interval_minutes: 15,
     stale_enabled: false, stale_days: 14, stale_action: 'downshelf', stale_dry_run: true,
+    metrics_enabled: false, metrics_refresh_times: '13:00,21:30', audit_check_minutes: 90,
+    auto_downshelf_audit_blocked: false, delivery_link_check_enabled: false,
+    delivery_link_check_interval_hours: 24, auto_downshelf_dead_link: false, ops_alerts_enabled: false,
   };
   const s = sched || defaultSched;
   const patchSched = (patch: Partial<SchedulerAccountConfig>) => setSched({ ...s, ...patch });
@@ -522,6 +534,7 @@ const PublishCenter: React.FC = () => {
                     </span>
                   )}
                   {e.delivery_content && <span className="rounded bg-blue-50 px-1.5 py-0.5 text-xs text-blue-700">含自动发货网盘</span>}
+                {e.item_id && deliveryStatuses[e.item_id] && <span className={`rounded px-1.5 py-0.5 text-xs ${deliveryStatuses[e.item_id] === 'dead' ? 'bg-red-50 text-red-700' : deliveryStatuses[e.item_id] === 'alive' ? 'bg-emerald-50 text-emerald-700' : 'bg-gray-100 text-gray-600'}`}>网盘 {deliveryStatuses[e.item_id]}</span>}
                 </div>
                 {e.prepared_title && e.prepared_title !== e.raw_title && (
                   <p className="mt-0.5 truncate text-xs text-gray-400">原始名称：{e.raw_title}</p>
@@ -611,9 +624,19 @@ const PublishCenter: React.FC = () => {
               <SelectField label="处理方式" value={s.stale_action} onChange={v => patchSched({ stale_action: v as any })}
                 options={[['downshelf', '仅自动下架'], ['downshelf_reshelf', '下架后重新上架'], ['reshelf_retitled', '下架微调标题后重上架']]} />
             </div>
+            <div className="grid gap-3 rounded-lg border border-gray-100 bg-gray-50 p-3 md:grid-cols-3">
+              <SelectField label="商品指标与新品体检" value={s.metrics_enabled ? '1' : '0'} onChange={v => patchSched({ metrics_enabled: v === '1' })} options={[["0", "关闭"], ["1", "开启定时巡检"]]} />
+              <label className="block"><span className="field-label">指标巡检时点</span><input className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.metrics_refresh_times ?? '13:00,21:30'} onChange={e => patchSched({ metrics_refresh_times: e.target.value })} /></label>
+              <SelectField label="新发 -9 自动下架" value={s.auto_downshelf_audit_blocked ? '1' : '0'} onChange={v => patchSched({ auto_downshelf_audit_blocked: v === '1' })} options={[["0", "关闭"], ["1", "90分钟后止损"]]} />
+              <SelectField label="网盘链接定时巡检" value={s.delivery_link_check_enabled ? '1' : '0'} onChange={v => patchSched({ delivery_link_check_enabled: v === '1' })} options={[["0", "关闭"], ["1", "开启"]]} />
+              <label className="block"><span className="field-label">巡检间隔(小时)</span><input type="number" min={12} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.delivery_link_check_interval_hours ?? 24} onChange={e => patchSched({ delivery_link_check_interval_hours: Number(e.target.value) })} /></label>
+              <SelectField label="死链自动下架" value={s.auto_downshelf_dead_link ? '1' : '0'} onChange={v => patchSched({ auto_downshelf_dead_link: v === '1' })} options={[["0", "关闭"], ["1", "仅明确死链下架"]]} />
+              <SelectField label="运维主动告警" value={s.ops_alerts_enabled ? '1' : '0'} onChange={v => patchSched({ ops_alerts_enabled: v === '1' })} options={[["0", "关闭"], ["1", "发送到已启用渠道"]]} />
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={async () => { await saveShelfScheduler(cookieId, s); notify('调度配置已保存生效', 'success'); await loadSched(); }}>保存调度配置</button>
               <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runShelfSchedulerTick(); notify(`已触发一次调度巡检：${JSON.stringify(r.report).slice(0, 120)}`, 'info'); await Promise.all([loadCatalog(), loadSched()]); }}>立即触发一次巡检</button>
+              <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const { refreshItemMetrics } = await import('../services/api'); const result = await refreshItemMetrics(cookieId); notify(`指标更新完成：${result.report.checked} 件商品`, 'success'); }}>立即采集商品指标</button>
               <button
                 type="button"
                 disabled={polishingNow}
@@ -637,7 +660,7 @@ const PublishCenter: React.FC = () => {
               </button>
               {curPolish?.at && (
                 <span className="rounded bg-emerald-50 px-2 py-1 text-xs text-emerald-700">
-                  最近擦亮 {curPolish.at}（新擦亮 {curPolish.newly_polished ?? 0} · 今日已擦亮 {curPolish.already_polished ?? 0} · 失败 {curPolish.failed ?? 0}）
+                  最近擦亮 {curPolish.at}（新擦亮 {curPolish.newly_polished ?? 0} · 今日已擦亮 {curPolish.already_polished ?? 0} · 新发免擦 {curPolish.skipped_new ?? 0} · 失败 {curPolish.failed ?? 0}）
                 </span>
               )}
               {schedLast.at && <span className="text-xs text-gray-400">上次后台巡检 {schedLast.at}</span>}
@@ -675,6 +698,10 @@ const PublishCenter: React.FC = () => {
                   </button>
                 )}
               </div>
+              <label className="flex cursor-pointer items-center gap-2 rounded-md border border-gray-200 px-3 py-2 text-xs text-gray-700">
+                <input type="checkbox" checked={checkLinksOnImport} onChange={e => setCheckLinksOnImport(e.target.checked)} />
+                入池时免登录预检网盘链接（验证码或不确定结果不会自动下架）
+              </label>
               <textarea
                 className="ios-input h-44 w-full rounded-md px-3 py-2 text-sm"
                 value={importText}

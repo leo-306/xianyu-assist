@@ -173,6 +173,10 @@ export interface Item {
   last_seen_at?: string;
   created_at?: string;
   updated_at?: string;
+  browse_count?: number;
+  want_count?: number;
+  remote_item_status?: number;
+  metrics_updated_at?: string;
 }
 
 export interface ProductVariantBinding {

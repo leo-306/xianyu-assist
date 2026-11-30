@@ -83,6 +83,14 @@ class OpenApiStore:
             for col_name, col_def in migrations:
                 if col_name not in existing_cols:
                     c.execute(f"ALTER TABLE product_catalog ADD COLUMN {col_name} {col_def}")
+            c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='item_info'")
+            if c.fetchone():
+                c.execute("""UPDATE item_info SET published_at = (
+                             SELECT MAX(p.published_at) FROM product_catalog p
+                             WHERE p.cookie_id=item_info.cookie_id AND p.item_id=item_info.item_id)
+                             WHERE published_at IS NULL AND EXISTS (
+                             SELECT 1 FROM product_catalog p WHERE p.cookie_id=item_info.cookie_id
+                             AND p.item_id=item_info.item_id AND p.published_at IS NOT NULL)""")
             self.db.conn.commit()
         self._ready = True
         self._seed_profiles()

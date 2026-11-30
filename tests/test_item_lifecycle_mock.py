@@ -169,6 +169,13 @@ class LifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res["already_polished"], 1)
         self.assertEqual(res["failed"], 0)
 
+    def test_new_publish_polish_business_response_is_a_normal_skip(self):
+        from utils.item_polish import is_new_item_skip
+
+        self.assertTrue(is_new_item_skip("FAIL_BIZ_IDLEITEM_POLISH::新发布商品24小时内暂时无法擦亮"))
+        self.assertFalse(is_new_item_skip("FAIL_BIZ_IDLEITEM_POLISH_AGAIN::已擦亮"))
+        self.assertFalse(is_new_item_skip("FAIL_SYS_USER_VALIDATE::RGV587_ERROR 新发布"))
+
     async def test_seller_verify_error_mapped(self):
         svc = FakeService(self.db, [({"ret": ["FAIL_BIZ_STRONG_VALID_VERIFY_INFO::未签署相关认证协议"]}, [])])
         with self.assertRaises(lc.SellerVerifyRequiredError):

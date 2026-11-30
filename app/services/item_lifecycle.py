@@ -164,6 +164,13 @@ def _to_bool(v: Any) -> bool:
     return bool(v)
 
 
+def _detail_int(value):
+    try:
+        return int(str(value).strip())
+    except ValueError:
+        return None
+
+
 def build_edit_payload(
     detail: Dict[str, Any],
     item_id: str,
@@ -382,13 +389,14 @@ class XianyuItemLifecycleService:
         return {"url": url, "widthSize": w, "heightSize": h}
 
     # ------------------------------------------------------------------ local sync
-    def _set_local_status(self, cookie_id: str, item_id: str, status: str) -> None:
+    def _set_local_status(self, cookie_id: str, item_id: str, status: str, *, newly_published=False) -> None:
         try:
             with self.db.lock:
                 c = self.db.conn.cursor()
                 c.execute(
-                    "UPDATE item_info SET listing_status=?, updated_at=CURRENT_TIMESTAMP "
-                    "WHERE cookie_id=? AND item_id=?", (status, cookie_id, item_id))
+                    "UPDATE item_info SET listing_status=?, updated_at=CURRENT_TIMESTAMP, "
+                    "published_at=CASE WHEN ? THEN CURRENT_TIMESTAMP ELSE published_at END "
+                    "WHERE cookie_id=? AND item_id=?", (status, newly_published, cookie_id, item_id))
                 self.db.conn.commit()
         except Exception as exc:
             logger.warning(f"更新本地 listing_status 失败: {exc}")
@@ -414,7 +422,7 @@ class XianyuItemLifecycleService:
             })
         except Exception as exc:
             logger.warning(f"写入本地 item_info 失败: {exc}")
-        self._set_local_status(cookie_id, item_id, "on_sale")
+        self._set_local_status(cookie_id, item_id, "on_sale", newly_published=True)
         return {"item_id": item_id, "item_url": f"https://www.goofish.com/item?id={item_id}",
                 "listing_status": "on_sale"}
 
@@ -465,17 +473,19 @@ class XianyuItemLifecycleService:
             logger.warning(f"同步本地编辑字段失败: {exc}")
         return {"item_id": str(item_id), "item_status": str(payload.get("itemStatus") or "")}
 
-    async def get_remote_item_detail(self, cookie_id: str, item_id: str) -> Dict[str, Any]:
+    async def get_remote_item_detail(self, cookie_id: str, item_id: str, *, sync_local=True) -> Dict[str, Any]:
         """调用 Mtop ``mtop.taobao.idle.pc.detail`` (v1.0) 查询线上商品详情并同步本地。"""
         data = await self.mtop(cookie_id, "mtop.taobao.idle.pc.detail", "1.0", {"itemId": str(item_id)})
-        item_do = data.get("itemDO") if isinstance(data.get("itemDO"), dict) else {}
+        item_do = data.get("itemDO")
+        if not isinstance(item_do, dict) or not item_do:
+            raise UpstreamError("闲鱼详情响应缺少商品数据")
         desc = str(item_do.get("desc") or "")
         title = str(item_do.get("title") or (desc.splitlines()[0] if desc else ""))
         sold_price = str(item_do.get("soldPrice") or item_do.get("price") or "")
         image_infos = item_do.get("imageInfos") or []
         first_img = str(image_infos[0].get("url") or "") if image_infos and isinstance(image_infos[0], dict) else ""
-        browse_cnt = int(item_do.get("browseCnt") or 0)
-        want_cnt = int(item_do.get("wantCnt") or 0)
+        browse_cnt = _detail_int(item_do.get("browseCnt"))
+        want_cnt = _detail_int(item_do.get("wantCnt"))
         item_status = item_do.get("itemStatus")
         status_str = str(item_status) if item_status is not None else "0"
         if status_str == "-9":
@@ -484,7 +494,7 @@ class XianyuItemLifecycleService:
             listing_status = "off_shelf"
         else:
             listing_status = "on_sale"
-        if title or desc:
+        if sync_local and (title or desc):
             try:
                 self.db.save_item_info(cookie_id, str(item_id), {
                     "title": title,
@@ -492,7 +502,8 @@ class XianyuItemLifecycleService:
                     "price": sold_price,
                     "item_image": first_img,
                 })
-                self._set_local_status(cookie_id, str(item_id), listing_status)
+                if _detail_int(item_status) is not None:
+                    self._set_local_status(cookie_id, str(item_id), listing_status)
             except Exception as exc:
                 logger.warning(f"回写远程详情至本地失败: {exc}")
         return {
@@ -508,7 +519,7 @@ class XianyuItemLifecycleService:
         }
 
     async def polish_item(self, cookie_id: str, item_id: str) -> Dict[str, Any]:
-        from utils.item_polish import polish_item as _polish
+        from utils.item_polish import is_new_item_skip, polish_item as _polish
 
         async def _do():
             cookies_str = self._load_cookies(cookie_id)
@@ -518,9 +529,17 @@ class XianyuItemLifecycleService:
                 self._persist_cookies(cookie_id, res["cookies_str"])
             msg = res.get("message", "")
             if res.get("success"):
-                return {"already_polished": bool(res.get("already_polished")), "message": msg}
+                return {"already_polished": bool(res.get("already_polished")), "skipped_new": False, "message": msg}
             if "IDLEITEM_POLISH_AGAIN" in msg:
-                return {"already_polished": True, "message": msg}
+                return {"already_polished": True, "skipped_new": False, "message": msg}
+            if "SESSION_EXPIRED" in msg or ("LOGIN" in msg.upper() and "FAIL_SYS" in msg):
+                raise AccountOfflineError("账号 Cookie 已失效，请重新扫码登录", [msg])
+            item = self.db.get_item_info(cookie_id, str(item_id)) if "暂时无法擦亮" in msg else None
+            if res.get("skipped_new") or is_new_item_skip(
+                msg, (item or {}).get("published_at") or (item or {}).get("created_at")
+            ):
+                logger.info(f"【{cookie_id}】商品 {item_id} 新发免擦亮: {msg}")
+                return {"already_polished": False, "skipped_new": True, "message": msg}
             raise UpstreamError(msg, [msg])
 
         try:

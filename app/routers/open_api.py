@@ -28,6 +28,8 @@ from app.services.pre_publish_pipeline import (
     PrePublishPipelineConfig,
 )
 from app.services.shelf_scheduler import ShelfScheduler
+from app.services.item_metrics_monitor import metrics_overview
+from app.services.delivery_link_checker import check_open_delivery_content, list_delivery_link_statuses
 from utils.risk_control import registry as risk_registry
 
 T = TypeVar("T")
@@ -169,6 +171,7 @@ class ShelfResult(BaseModel):
     listing_status: Optional[str] = None
     item_status: Optional[str] = None
     already_polished: Optional[bool] = None
+    skipped_new: Optional[bool] = None
     message: Optional[str] = None
 
 
@@ -642,6 +645,14 @@ def create_open_api_router(
     async def open_import_catalog(body: CatalogImportIn, background_tasks: BackgroundTasks):
         _need_account(body.cookie_id)
         results = _enqueue_catalog_import(store, db, body, background_tasks)
+        precheck = []
+        if body.check_delivery_links:
+            if len(body.items) > 100:
+                raise ValueError("单次网盘预检最多支持 100 条商品")
+            for entry in body.items:
+                precheck.append({"raw_title": entry.raw_title, **await check_open_delivery_content(entry.delivery_content)})
+            for result, checked in zip(results, precheck):
+                result["delivery_check"] = {key: value for key, value in checked.items() if key != "raw_title"}
         return ok(
             [CatalogImportResultItem(**r) for r in results],
             "已入池并启动后台自动预生成任务" if body.auto_prepare else "已原样入池待发",
@@ -670,6 +681,7 @@ class CatalogImportIn(BaseModel):
     auto_prepare: bool = Field(
         default=True, description="导入后是否自动运行流水线预生成标题、描述与封面图并固化到待发池"
     )
+    check_delivery_links: bool = False
     items: List[CatalogImportItem] = Field(min_length=1, max_length=500)
 
 
@@ -678,6 +690,7 @@ class CatalogImportResultItem(BaseModel):
     raw_title: str
     status: str
     compliance: ComplianceInfo
+    delivery_check: Optional[Dict[str, Any]] = None
 
 
 class CatalogOut(BaseModel):
@@ -800,6 +813,18 @@ class SchedulerAccountCfg(BaseModel):
     stale_days: int = Field(default=14, ge=1, le=365)
     stale_action: Literal["downshelf", "downshelf_reshelf", "reshelf_retitled"] = "downshelf"
     stale_dry_run: bool = True
+    metrics_enabled: bool = False
+    metrics_refresh_times: str = Field(default="13:00,21:30", max_length=80)
+    audit_check_minutes: int = Field(default=90, ge=90, le=10080)
+    auto_downshelf_audit_blocked: bool = False
+    delivery_link_check_enabled: bool = False
+    delivery_link_check_interval_hours: int = Field(default=24, ge=12, le=720)
+    auto_downshelf_dead_link: bool = False
+    ops_alerts_enabled: bool = False
+
+
+class DeliveryLinkCheckIn(BaseModel):
+    contents: List[str] = Field(min_length=1, max_length=100)
 
 
 def create_open_api_admin_router(
@@ -994,6 +1019,33 @@ def create_open_api_admin_router(
     @router.post("/scheduler/tick")
     async def scheduler_tick(_: Dict = Depends(admin)):
         return {"success": True, "report": await scheduler.tick()}
+
+    @router.get("/metrics/overview/{cookie_id}")
+    def metrics_get(cookie_id: str, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        return {"success": True, **metrics_overview(db, cookie_id)}
+
+    @router.post("/metrics/refresh/{cookie_id}")
+    async def metrics_refresh(cookie_id: str, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        return {"success": True, **await scheduler.refresh_metrics(cookie_id)}
+
+    @router.post("/delivery-links/check")
+    async def delivery_link_check(body: DeliveryLinkCheckIn, _: Dict = Depends(admin)):
+        results = []
+        for index, value in enumerate(body.contents):
+            if index:
+                await asyncio.sleep(random.uniform(2, 4))
+            results.append(await check_open_delivery_content(value))
+        return {"success": True, "results": results}
+
+    @router.get("/delivery-links/status/{cookie_id}")
+    def delivery_link_status(cookie_id: str, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        return {"success": True, "items": list_delivery_link_statuses(db, cookie_id)}
 
     @router.get("/gemini-bridge/status")
     async def gemini_bridge_status(_: Dict = Depends(admin)):

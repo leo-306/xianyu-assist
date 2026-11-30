@@ -38,6 +38,8 @@ import {
   getItemDeliveryConfig,
   getItemDeliveryConfigs,
   getItems,
+  getItemMetrics,
+  refreshItemMetrics,
   getShippingRules,
   saveItemDeliveryConfig,
   polishItems,
@@ -195,6 +197,8 @@ const ItemList: React.FC = () => {
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
   const [polishing, setPolishing] = useState(false);
+  const [metrics, setMetrics] = useState<Record<string, Record<string, any>>>({});
+  const [refreshingMetrics, setRefreshingMetrics] = useState(false);
   // 商品列表按账号过滤，多账号时避免混在一起看不清归属
   const [listAccountFilter, setListAccountFilter] = useState('');
   // 商品分页
@@ -330,6 +334,29 @@ const ItemList: React.FC = () => {
   const reloadDeliveryConfigs = async () => {
     setDeliveryConfigs(await getItemDeliveryConfigs());
   };
+
+  const loadMetrics = async (cookieId: string) => {
+    const result = await getItemMetrics(cookieId);
+    setMetrics(current => ({ ...current, ...Object.fromEntries(result.items.map(item => [`${cookieId}:${item.item_id}`, item])) }));
+  };
+
+  const handleRefreshMetrics = async () => {
+    if (!selectedAccount) return;
+    setRefreshingMetrics(true);
+    try {
+      await refreshItemMetrics(selectedAccount);
+      await loadMetrics(selectedAccount);
+      setNotice({ type: 'success', message: '商品浏览与想要数据已更新' });
+    } catch (error) {
+      setNotice({ type: 'error', message: error instanceof Error ? error.message : '指标更新失败' });
+    } finally {
+      setRefreshingMetrics(false);
+    }
+  };
+
+  useEffect(() => {
+    if (selectedAccount) void loadMetrics(selectedAccount).catch(() => undefined);
+  }, [selectedAccount]);
 
   useEffect(() => {
     void loadData();
@@ -862,6 +889,11 @@ const ItemList: React.FC = () => {
                 <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
                 {syncing ? '正在同步' : '同步商品'}
               </button>
+              <button type="button" onClick={handleRefreshMetrics} disabled={refreshingMetrics || !selectedAccount}
+                className="ios-btn-secondary flex items-center justify-center gap-2 rounded-md px-3 py-2 text-sm">
+                <RefreshCw className={`h-4 w-4 ${refreshingMetrics ? 'animate-spin' : ''}`} />
+                {refreshingMetrics ? '更新指标中' : '刷新浏览/想要'}
+              </button>
               <button
                 type="button"
                 onClick={handlePolish}
@@ -936,6 +968,16 @@ const ItemList: React.FC = () => {
                             }`}>
                               {item.item_title || '未命名商品'}
                             </h3>
+                            {metrics[`${item.cookie_id}:${item.item_id}`] && (
+                              <span className="status-badge shrink-0 bg-sky-50 text-sky-700">
+                                浏览 {metrics[`${item.cookie_id}:${item.item_id}`].browse_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].browse_today ?? 0}）· 想要 {metrics[`${item.cookie_id}:${item.item_id}`].want_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].want_today ?? 0}）
+                              </span>
+                            )}
+                            {metrics[`${item.cookie_id}:${item.item_id}`] && (
+                              <span className="status-badge shrink-0 bg-sky-50 text-sky-700">
+                                浏览 {metrics[`${item.cookie_id}:${item.item_id}`].browse_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].browse_today ?? 0}）· 想要 {metrics[`${item.cookie_id}:${item.item_id}`].want_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].want_today ?? 0}）
+                              </span>
+                            )}
                             {isOffShelf(item) && (
                               <span
                                 className="status-badge shrink-0 bg-gray-100 text-gray-500"

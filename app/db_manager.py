@@ -656,6 +656,32 @@ class DBManager:
                 logger.info("item_info 表 item_image 列添加完成")
 
             # 创建自动发货规则表
+            cursor.execute("PRAGMA table_info(item_info)")
+            item_columns = {row[1] for row in cursor.fetchall()}
+            for name, definition in (
+                ("browse_count", "INTEGER DEFAULT 0"),
+                ("want_count", "INTEGER DEFAULT 0"),
+                ("remote_item_status", "INTEGER DEFAULT 0"),
+                ("metrics_updated_at", "TIMESTAMP"),
+                ("published_at", "TIMESTAMP"),
+                ("audit_checked_at", "TIMESTAMP"),
+            ):
+                if name not in item_columns:
+                    cursor.execute(f"ALTER TABLE item_info ADD COLUMN {name} {definition}")
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS item_metrics_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cookie_id TEXT NOT NULL,
+                item_id TEXT NOT NULL,
+                browse_count INTEGER NOT NULL,
+                want_count INTEGER NOT NULL,
+                item_status INTEGER,
+                recorded_date TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (cookie_id, item_id) REFERENCES item_info(cookie_id, item_id) ON DELETE CASCADE,
+                UNIQUE(cookie_id, item_id, recorded_date)
+            )
+            ''')
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS delivery_rules (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -6859,7 +6885,8 @@ class DBManager:
                         cursor,
                         f"UPDATE item_info SET listing_status = 'on_sale', "
                         f"last_seen_at = CURRENT_TIMESTAMP "
-                        f"WHERE cookie_id = ? AND item_id IN ({placeholders})",
+                        f"WHERE cookie_id = ? AND item_id IN ({placeholders}) "
+                        f"AND listing_status != 'audit_blocked'",
                         [cookie_id, *ids]
                     )
                     on_sale = cursor.rowcount or 0
@@ -6868,7 +6895,7 @@ class DBManager:
                         cursor,
                         f"UPDATE item_info SET listing_status = 'off_shelf' "
                         f"WHERE cookie_id = ? AND item_id NOT IN ({placeholders}) "
-                        f"AND listing_status != 'off_shelf'",
+                        f"AND listing_status NOT IN ('off_shelf', 'audit_blocked')",
                         [cookie_id, *ids]
                     )
                     off_shelf = cursor.rowcount or 0
@@ -6877,7 +6904,7 @@ class DBManager:
                     self._execute_sql(
                         cursor,
                         "UPDATE item_info SET listing_status = 'off_shelf' "
-                        "WHERE cookie_id = ? AND listing_status != 'off_shelf'",
+                        "WHERE cookie_id = ? AND listing_status NOT IN ('off_shelf', 'audit_blocked')",
                         [cookie_id]
                     )
                     off_shelf = cursor.rowcount or 0

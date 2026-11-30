@@ -34,6 +34,9 @@ from app.services.item_publisher import (
     upgrade_catalog_gemini_cover,
 )
 from app.services.open_api_store import OpenApiStore
+from app.services.item_metrics_monitor import ItemMetricsMonitor, metrics_overview
+from app.services.delivery_link_checker import refresh_delivery_rules
+from app.services.ops_notifier import OpsNotifier
 
 SETTING_KEY = "shelf_scheduler_config"
 POLISH_STATE_KEY = "shelf_scheduler_polish_state"
@@ -54,6 +57,14 @@ DEFAULT_ACCOUNT_CFG = {
     "stale_days": 14,
     "stale_action": "downshelf",
     "stale_dry_run": True,
+    "metrics_enabled": False,
+    "metrics_refresh_times": "13:00,21:30",
+    "audit_check_minutes": 90,
+    "auto_downshelf_audit_blocked": False,
+    "delivery_link_check_enabled": False,
+    "delivery_link_check_interval_hours": 24,
+    "auto_downshelf_dead_link": False,
+    "ops_alerts_enabled": False,
 }
 
 
@@ -76,6 +87,10 @@ def _parse_polish_slots(raw_times: str) -> List[str]:
 class ShelfScheduler:
     def __init__(self, db, store: OpenApiStore, lifecycle: XianyuItemLifecycleService):
         self.db, self.store, self.lifecycle = db, store, lifecycle
+        self.ops_notifier = OpsNotifier(db)
+        self.metrics_monitor = ItemMetricsMonitor(db, store, lifecycle, self._notify_ops)
+        self._metrics_checked = {}
+        self._delivery_checked = {}
         self.last_run: Dict[str, Any] = {}
         self.last_polish: Dict[str, Any] = self._load_polish_state()
         self._stale_checked_day: Dict[str, str] = {}
@@ -117,6 +132,15 @@ class ShelfScheduler:
 
     def account_cfg(self, cookie_id: str) -> Dict[str, Any]:
         return {**DEFAULT_ACCOUNT_CFG, **self.get_config()["accounts"].get(cookie_id, {})}
+
+    async def _notify_ops(self, cookie_id, event_type, title, detail):
+        if not self.account_cfg(cookie_id).get("ops_alerts_enabled"):
+            return 0
+        return await self.ops_notifier.notify(cookie_id, event_type, title, detail)
+
+    async def refresh_metrics(self, cookie_id, *, full=True, now=None):
+        report = await self.metrics_monitor.refresh(cookie_id, self.account_cfg(cookie_id), full=full, now=now)
+        return {"report": report, "overview": metrics_overview(self.db, cookie_id)}
 
     # ---- decisions ----
     def in_window(self, cfg: Dict[str, Any], now: Optional[datetime] = None) -> bool:
@@ -309,7 +333,7 @@ class ShelfScheduler:
         cur_min = now.hour * 60 + now.minute
         slots = _parse_polish_slots(str(cfg.get("polish_times") or "09:15,12:30,19:30"))
         passed = [s for s in slots if _minutes(s) <= cur_min]
-        if not passed:
+        if cur_min < 9 * 60 + 5 or not passed:
             return None
         latest_slot = passed[-1]
         today = now.strftime("%Y-%m-%d")
@@ -341,6 +365,7 @@ class ShelfScheduler:
             "total": res.get("total", 0),
             "newly_polished": res.get("newly_polished", 0),
             "already_polished": res.get("already_polished", 0),
+            "skipped_new": res.get("skipped_new", 0),
             "failed": res.get("failed", 0),
             "done_slots_by_day": done_by_day,
         }
@@ -355,6 +380,22 @@ class ShelfScheduler:
             try:
                 if self.due_for_publish(cookie_id, cfg, now):
                     report[cookie_id] = await self.publish_next(cookie_id, cfg)
+                current = now or datetime.now()
+                stamp = current.strftime("%Y-%m-%d %H:%M")
+                slots = _parse_polish_slots(cfg["metrics_refresh_times"])
+                if cfg["metrics_enabled"] and current.minute == 0 and current.strftime("%H:%M") in slots:
+                    if self._metrics_checked.get(cookie_id) != stamp:
+                        self._metrics_checked[cookie_id] = stamp
+                        report[f"{cookie_id}:metrics"] = await self.refresh_metrics(cookie_id)
+                if cfg["delivery_link_check_enabled"]:
+                    last = self._delivery_checked.get(cookie_id, 0)
+                    if time.time() - last >= int(cfg["delivery_link_check_interval_hours"]) * 3600:
+                        self._delivery_checked[cookie_id] = time.time()
+                        report[f"{cookie_id}:delivery_links"] = await refresh_delivery_rules(
+                            self.db, self.lifecycle, cookie_id,
+                            auto_downshelf=cfg["auto_downshelf_dead_link"], notify=self._notify_ops,
+                            interval_hours=cfg["delivery_link_check_interval_hours"],
+                        )
                 slot = self.due_polish_slot(cookie_id, cfg, now)
                 if slot:
                     report[f"{cookie_id}:polish"] = await self.run_polish(
@@ -370,9 +411,11 @@ class ShelfScheduler:
                     report[f"{cookie_id}:stale"] = await self.sweep_stale(cookie_id, cfg)
             except RiskBlockedError as exc:
                 report[cookie_id] = {"paused_by_risk": str(exc)}
+                await self._notify_ops(cookie_id, "risk_blocked", "闲鱼账号触发风控熔断", str(exc))
             except AccountOfflineError as exc:
                 logger.warning(f"调度器暂停发布（账号 {cookie_id} Cookie 需重新登录，待发池保持 ready）: {exc}")
                 report[cookie_id] = {"paused_by_offline": str(exc)}
+                await self._notify_ops(cookie_id, "cookie_offline", "闲鱼 Cookie 已掉线", str(exc))
             except Exception as exc:
                 logger.error(f"调度器处理账号 {cookie_id} 异常: {exc}")
         self.last_run = {"at": datetime.now().isoformat(timespec="seconds"), "report": report}

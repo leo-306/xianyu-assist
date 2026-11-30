@@ -137,13 +137,13 @@
 
 ### P1：流量监控、死链防差评与擦亮精细化（优先推进 · Batch A）
 
-- [ ] **[POL-1] 新发布未满 24h 商品的「免擦亮状态」精准识别**
+- [x] **[POL-1] 新发布未满 24h 商品的「免擦亮状态」精准识别**
   - **目标文件**：`utils/item_polish.py`、`app/services/shelf_scheduler.py`、`frontend/components/PublishCenter.tsx`
   - **验收标准**：识别刚发布未满 24h 商品的平台免擦亮响应（或创建时长兜底），返回 `skipped_new` 计数而不再误计入 `failed`，UI 清晰展示「新发免擦 X 件」。
-- [ ] **[MON-1] 全店商品「浏览量 / 想要数 / `-9` 暗中限流」定时采集看板与自动止损**
+- [x] **[MON-1] 全店商品「浏览量 / 想要数 / `-9` 暗中限流」定时采集看板与自动止损**
   - **目标文件**：`app/services/item_metrics_monitor.py`、`app/db_manager.py`、`app/routers/open_api.py`、`frontend/components/ItemList.tsx`、`frontend/components/PublishCenter.tsx`
   - **验收标准**：定时及手动拉取 `mtop.taobao.idle.pc.detail` 的 `browseCnt`、`wantCnt`、`itemStatus` 并落库日快照计算今日增量；新发满 90 分钟商品自动巡检，若命中 `itemStatus == -9` 自动标记 `audit_blocked` 并按开关自动下架止损。
-- [ ] **[MON-2] 自动发货网盘链接「死链 / 提取码失效」预检与定时巡检**
+- [x] **[MON-2] 自动发货网盘链接「死链 / 提取码失效」预检与定时巡检**
   - **目标文件**：`app/services/delivery_link_checker.py`、`app/routers/open_api.py`、`frontend/components/PublishCenter.tsx`
   - **验收标准**：免登录探测百度网盘、夸克网盘等分享链接是否失效取消（遇验证码标 `unknown` 绝不误杀），入池预检告警 + 在售死链可选自动下架防差评。
 
@@ -161,7 +161,7 @@
 
 ### P3：主动运维告警与滞销重发闭环（Batch A / B）
 
-- [ ] **[ALERT-1] 核心异常主动手机推送告警（复用 `notification_channels`）**
+- [x] **[ALERT-1] 核心异常主动手机推送告警（复用 `notification_channels`）**
   - **目标文件**：`app/services/ops_notifier.py`、`app/services/shelf_scheduler.py`
   - **验收标准**：当发生 Cookie 掉线、滑块风控熔断、`itemStatus=-9` 限流下架或网盘死链时，自动通过已配置的飞书/企微/Bark 渠道推送告警（带 4 小时同类防刷屏冷却）。
 - [ ] **[REL-1] 滞销品「彻底下架旧 ID + 换新标题/新封面重发全新商品 ID」**

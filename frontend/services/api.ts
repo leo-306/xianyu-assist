@@ -1623,6 +1623,14 @@ export interface SchedulerAccountConfig {
   stale_days: number;
   stale_action: 'downshelf' | 'downshelf_reshelf' | 'reshelf_retitled';
   stale_dry_run: boolean;
+  metrics_enabled?: boolean;
+  metrics_refresh_times?: string;
+  audit_check_minutes?: number;
+  auto_downshelf_audit_blocked?: boolean;
+  delivery_link_check_enabled?: boolean;
+  delivery_link_check_interval_hours?: number;
+  auto_downshelf_dead_link?: boolean;
+  ops_alerts_enabled?: boolean;
 }
 
 export interface ComplianceWordlistPayload {
@@ -1658,8 +1666,9 @@ export const importCatalog = (data: {
   profile_id?: number | null;
   pipeline?: PipelineConfig;
   auto_prepare?: boolean;
+  check_delivery_links?: boolean;
   items: Array<{ raw_title: string; price: number; delivery_content?: string; image_url?: string; description?: string }>;
-}): Promise<{ success: boolean; results: Array<{ id: number; raw_title: string; status: string; compliance: { risk_level: string; hits: Array<{ word: string; level: string }> } }> }> =>
+}): Promise<{ success: boolean; results: Array<{ id: number; raw_title: string; status: string; delivery_check?: { status: string }; compliance: { risk_level: string; hits: Array<{ word: string; level: string }> } }> }> =>
   post('/api/open-api/catalog/import', data);
 export const getCatalogCover = (id: number): Promise<{ success: boolean; cover_base64: string | null }> =>
   get(`/api/open-api/catalog/${id}/cover`);
@@ -1690,3 +1699,9 @@ export const runShelfSchedulerTick = (): Promise<{ success: boolean; report: Rec
   post('/api/open-api/scheduler/tick', undefined, { timeout: 300000 });
 export const runSchedulerPolish = (cookieId: string): Promise<{ success: boolean; polish: Record<string, any> }> =>
   post(`/api/open-api/scheduler/${encodeURIComponent(cookieId)}/polish`, undefined, { timeout: 180000 });
+export const getItemMetrics = (cookieId: string): Promise<{ success: boolean; items: Array<Record<string, any>> }> =>
+  get(`/api/open-api/metrics/overview/${encodeURIComponent(cookieId)}`);
+export const refreshItemMetrics = (cookieId: string): Promise<{ success: boolean; report: any; overview: any }> =>
+  post(`/api/open-api/metrics/refresh/${encodeURIComponent(cookieId)}`, undefined, { timeout: 300000 });
+export const getDeliveryLinkStatuses = (cookieId: string): Promise<{ success: boolean; items: Array<{ item_id: string; status: string }> }> =>
+  get(`/api/open-api/delivery-links/status/${encodeURIComponent(cookieId)}`);

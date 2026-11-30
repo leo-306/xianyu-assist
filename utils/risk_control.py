@@ -59,6 +59,7 @@ class AccountGuard:
         self._tokens = float(self.rate_per_minute)
         self._last_refill = time.monotonic()
         self._lock = asyncio.Lock()
+        self.request_lock = asyncio.Lock()
 
     # ---------------- 熔断 ----------------
 
@@ -166,17 +167,17 @@ async def guarded_call(cookie_id: str, coro_factory):
         RiskControlBlocked: 账号处于冷却期。
     """
     guard = registry.get(cookie_id)
-    if guard.is_blocked:
-        raise RiskControlBlocked(
-            cookie_id, guard.remaining_seconds, guard.last_hit_reason
-        )
-
-    await guard.acquire()
-    try:
-        result = await coro_factory()
-    except Exception as exc:
-        if is_risk_control_error(exc):
-            guard.trip(str(exc))
-        raise
-    guard.reset()
-    return result
+    async with guard.request_lock:
+        if guard.is_blocked:
+            raise RiskControlBlocked(
+                cookie_id, guard.remaining_seconds, guard.last_hit_reason
+            )
+        await guard.acquire()
+        try:
+            result = await coro_factory()
+        except Exception as exc:
+            if is_risk_control_error(exc):
+                guard.trip(str(exc))
+            raise
+        guard.reset()
+        return result
