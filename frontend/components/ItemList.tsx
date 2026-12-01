@@ -962,17 +962,12 @@ const ItemList: React.FC = () => {
                           <ItemImage item={item} />
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex min-w-0 flex-wrap items-start gap-2">
-                            <h3 className={`min-w-0 flex-1 text-sm font-bold leading-5 ${
-                              isOffShelf(item) ? 'text-gray-400 line-through' : 'text-gray-900'
-                            }`}>
-                              {item.item_title || '未命名商品'}
-                            </h3>
-                            {metrics[`${item.cookie_id}:${item.item_id}`] && (
-                              <span className="status-badge shrink-0 bg-sky-50 text-sky-700">
-                                浏览 {metrics[`${item.cookie_id}:${item.item_id}`].browse_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].browse_today ?? 0}）· 想要 {metrics[`${item.cookie_id}:${item.item_id}`].want_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].want_today ?? 0}）
-                              </span>
-                            )}
+                          <h3 className={`line-clamp-2 text-sm font-bold leading-5 ${
+                            isOffShelf(item) ? 'text-gray-400 line-through' : 'text-gray-900'
+                          }`}>
+                            {item.item_title || '未命名商品'}
+                          </h3>
+                          <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
                             {metrics[`${item.cookie_id}:${item.item_id}`] && (
                               <span className="status-badge shrink-0 bg-sky-50 text-sky-700">
                                 浏览 {metrics[`${item.cookie_id}:${item.item_id}`].browse_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].browse_today ?? 0}）· 想要 {metrics[`${item.cookie_id}:${item.item_id}`].want_count ?? 0}（+{metrics[`${item.cookie_id}:${item.item_id}`].want_today ?? 0}）
