@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { CalendarClock, CheckCircle2, Eye, FileUp, Image as ImageIcon, Loader2, Pencil, RefreshCw, Rocket, Save, ShieldAlert, Sparkles, Trash2, X } from 'lucide-react';
 import {
   CatalogEntry,
@@ -648,9 +649,9 @@ const PublishCenter: React.FC = () => {
         </div>
       </section>
 
-      {preview && (
+      {preview && createPortal(
         <div className="modal-overlay" onClick={() => setPreview(null)}>
-          <div className="modal-container modal-container-lg" onClick={e => e.stopPropagation()}>
+          <div className="modal-container" onClick={e => e.stopPropagation()}>
             <div className="modal-header flex items-center justify-between gap-4">
               <div className="flex items-center gap-2">
                 <h3 className="text-base font-bold text-gray-900">预制图文预览（条目 #{preview.id}）</h3>
@@ -684,7 +685,8 @@ const PublishCenter: React.FC = () => {
               <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={() => setPreview(null)}>关闭</button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
       <section className="section-panel">
@@ -784,9 +786,9 @@ const PublishCenter: React.FC = () => {
         onCloned={() => { void loadCatalog(cookieId); }}
       />
 
-      {editEntry && (
-        <div className="modal-overlay">
-          <div className="modal-container modal-container-lg">
+      {editEntry && createPortal(
+        <div className="modal-overlay" onClick={() => setEditEntry(null)}>
+          <div className="modal-container" onClick={e => e.stopPropagation()}>
             <div className="modal-header flex items-center justify-between gap-4">
               <div>
                 <h3 className="text-lg font-bold text-gray-900">补全 / 编辑复刻商品资料（条目 #{editEntry.id}）</h3>
@@ -833,12 +835,13 @@ const PublishCenter: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
 
-      {showImportModal && (
-        <div className="modal-overlay">
-          <div className="modal-container modal-container-lg">
+      {showImportModal && createPortal(
+        <div className="modal-overlay" onClick={() => setShowImportModal(false)}>
+          <div className="modal-container" onClick={e => e.stopPropagation()}>
             <div className="modal-header flex items-center justify-between gap-4">
               <div>
                 <h3 className="text-lg font-bold text-gray-900">批量上传商品并自动预生成入池</h3>
@@ -896,7 +899,8 @@ const PublishCenter: React.FC = () => {
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   );

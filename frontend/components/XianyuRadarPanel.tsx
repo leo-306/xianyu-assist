@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, CopyPlus, ExternalLink, Flame, Loader2, Radar, Search, X, Zap } from 'lucide-react';
 import {
   PipelineConfig,
@@ -316,9 +317,9 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
         )}
       </div>
 
-      {cloneTarget && (
-        <div className="modal-overlay">
-          <div className="modal-container">
+      {cloneTarget && createPortal(
+        <div className="modal-overlay" onClick={() => setCloneTarget(null)}>
+          <div className="modal-container" onClick={e => e.stopPropagation()}>
             <div className="modal-header flex items-center justify-between">
               <div>
                 <h3 className="text-base font-bold text-gray-900">一键做同款入池（自动原创改写 + 新封面）</h3>
@@ -373,7 +374,8 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
               </button>
             </div>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </section>
   );
