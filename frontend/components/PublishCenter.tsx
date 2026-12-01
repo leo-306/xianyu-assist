@@ -246,20 +246,25 @@ const PublishCenter: React.FC = () => {
   const handleViewPrepared = async (entry: CatalogEntry) => {
     if (entry.prepared_title) {
       setBusyId(entry.id);
-      let cover: string | undefined;
-      if (entry.has_prepared_cover) {
-        const c = await getCatalogCover(entry.id);
-        if (c.success && c.cover_base64) cover = c.cover_base64;
+      try {
+        let cover: string | undefined;
+        if (entry.has_prepared_cover) {
+          const c = await getCatalogCover(entry.id);
+          if (c.success && c.cover_base64) cover = c.cover_base64;
+        }
+        setPreview({
+          id: entry.id,
+          title: entry.prepared_title,
+          desc: entry.prepared_description || entry.description,
+          cover,
+          level: entry.compliance_level || 'GREEN',
+          warnings: [],
+        });
+      } catch (e: any) {
+        notify(e?.response?.data?.detail || e?.message || '读取预制图文失败', 'error');
+      } finally {
+        setBusyId(null);
       }
-      setBusyId(null);
-      setPreview({
-        id: entry.id,
-        title: entry.prepared_title,
-        desc: entry.prepared_description || entry.description,
-        cover,
-        level: entry.compliance_level || 'GREEN',
-        warnings: [],
-      });
       return;
     }
     await handleRegenerate(entry);
@@ -267,18 +272,23 @@ const PublishCenter: React.FC = () => {
 
   const handleRegenerate = async (entry: CatalogEntry) => {
     setBusyId(entry.id);
-    const res = await previewCatalogEntry(entry.id, { profile_id: profileId, pipeline });
-    setBusyId(null);
-    if (!res.success) { notify(res.message || '生成失败', 'error'); return; }
-    setPreview({
-      id: entry.id,
-      title: res.final_title,
-      desc: res.final_description,
-      cover: res.cover_preview_base64,
-      level: res.compliance?.risk_level || 'GREEN',
-      warnings: res.warnings || [],
-    });
-    await loadCatalog();
+    try {
+      const res = await previewCatalogEntry(entry.id, { profile_id: profileId, pipeline });
+      if (!res.success) { notify(res.message || '生成失败', 'error'); return; }
+      setPreview({
+        id: entry.id,
+        title: res.final_title,
+        desc: res.final_description,
+        cover: res.cover_preview_base64,
+        level: res.compliance?.risk_level || 'GREEN',
+        warnings: res.warnings || [],
+      });
+      await loadCatalog();
+    } catch (e: any) {
+      notify(e?.response?.data?.detail || e?.message || '生成图文失败', 'error');
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handlePublish = async (entry: CatalogEntry) => {
@@ -636,22 +646,46 @@ const PublishCenter: React.FC = () => {
             </div>
           ))}
         </div>
-        {preview && (
-          <div className="border-t border-gray-200 bg-amber-50/30 p-4 text-sm">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">
-                池内预制成果（条目 #{preview.id}）
-                <span className={`ml-2 rounded px-1.5 py-0.5 text-xs ${LEVEL_STYLE[preview.level]}`}>{LEVEL_TEXT[preview.level]}</span>
-              </span>
-              <button type="button" className="text-xs text-gray-500 hover:underline" onClick={() => setPreview(null)}>关闭预览</button>
-            </div>
-            <p className="mt-2 font-bold text-gray-900">{preview.title}</p>
-            <p className="mt-1 whitespace-pre-wrap text-gray-600">{preview.desc}</p>
-            {preview.warnings.map((w, i) => <p key={i} className="mt-1 text-xs text-amber-700">{w}</p>)}
-            {preview.cover && <img alt="封面预览" className="mt-3 h-52 w-52 rounded-md border object-cover shadow-sm" src={`data:image/jpeg;base64,${preview.cover}`} />}
-          </div>
-        )}
       </section>
+
+      {preview && (
+        <div className="modal-overlay" onClick={() => setPreview(null)}>
+          <div className="modal-container modal-container-lg" onClick={e => e.stopPropagation()}>
+            <div className="modal-header flex items-center justify-between gap-4">
+              <div className="flex items-center gap-2">
+                <h3 className="text-base font-bold text-gray-900">预制图文预览（条目 #{preview.id}）</h3>
+                <span className={`rounded px-1.5 py-0.5 text-xs ${LEVEL_STYLE[preview.level]}`}>{LEVEL_TEXT[preview.level]}</span>
+              </div>
+              <button type="button" onClick={() => setPreview(null)} className="rounded p-1.5 text-gray-500 hover:bg-gray-100" aria-label="关闭预览">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="modal-body space-y-3 text-sm">
+              <div className="flex flex-col gap-4 sm:flex-row">
+                {preview.cover ? (
+                  <img
+                    alt="封面预览"
+                    className="h-56 w-56 shrink-0 rounded-lg border border-gray-200 object-cover shadow-sm"
+                    src={`data:image/jpeg;base64,${preview.cover}`}
+                  />
+                ) : (
+                  <div className="flex h-56 w-56 shrink-0 items-center justify-center rounded-lg border border-dashed border-gray-300 bg-gray-50 text-xs text-gray-400">
+                    暂无预制封面图
+                  </div>
+                )}
+                <div className="min-w-0 flex-1 space-y-2">
+                  <p className="text-base font-bold text-gray-900">{preview.title}</p>
+                  <p className="whitespace-pre-wrap leading-relaxed text-gray-600">{preview.desc || '（暂无详情文案）'}</p>
+                  {preview.warnings.map((w, i) => <p key={i} className="text-xs text-amber-700">{w}</p>)}
+                </div>
+              </div>
+            </div>
+            <div className="modal-footer flex justify-end">
+              <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={() => setPreview(null)}>关闭</button>
+            </div>
+          </div>
+        </div>
+      )}
 
       <section className="section-panel">
         <SectionHeader
