@@ -149,9 +149,12 @@
 
 ### P2：询单转化率、多规格客单价与云端无人值守生图（Batch B & C）
 
-- [ ] **[CONV-1] 询单未拍买家的「单次温和自动跟进（防骚扰版）」**
-  - **目标文件**：`app/services/buyer_followup.py`、`XianyuAutoAsync.py`、`frontend/components/AIReply.tsx`（或 `Settings.tsx`）
+- [x] **[CONV-1] 询单未拍买家的「单次温和自动跟进（防骚扰版）」**
+  - **目标文件**：`app/services/buyer_followup.py`、`app/services/shelf_scheduler.py`、`app/routers/open_api.py`、`frontend/components/PublishCenter.tsx`
   - **验收标准**：仅在白天免打扰窗口（`09:00~22:30`）、买家咨询后 `20~90 分钟` 未下单且无拒绝词时触发，同一 `chat_id` 7 天内严格最多发送 1 次，落表防重。
+- [x] **[RADAR-1] 闲鱼爆款雷达与一键做同款入池**
+  - **目标文件**：`app/services/xianyu_radar.py`、`app/routers/open_api.py`、`frontend/components/XianyuRadarPanel.tsx`、`frontend/components/PublishCenter.tsx`
+  - **验收标准**：基于轻量 Mtop `mtop.taobao.idlemtopsearch.pc.search` (v1.0) 按分类/关键词实时扫描高「想要数」商品并附带红黄绿合规预检，支持「一键做同款入池」走原创改写与封面流水线自动入待发池。
 - [ ] **[IMG-1] 纯云端生图 API 可选通道（脱离宿主机 Chrome 插件依赖）**
   - **目标文件**：`app/services/cloud_image_client.py`、`app/services/cover_generator.py`、`frontend/components/PublishCenter.tsx`
   - **验收标准**：新增 `cover_mode = "cloud_image"`，支持 OpenAI Images 兼容接口（Flux / Kolors / GPT-Image）与 Gemini REST 接口直连生图，失败无缝降级本地卡片。

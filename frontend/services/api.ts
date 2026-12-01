@@ -1631,6 +1631,13 @@ export interface SchedulerAccountConfig {
   delivery_link_check_interval_hours?: number;
   auto_downshelf_dead_link?: boolean;
   ops_alerts_enabled?: boolean;
+  followup_enabled?: boolean;
+  followup_delay_minutes?: number;
+  followup_max_age_minutes?: number;
+  followup_window_start?: string;
+  followup_window_end?: string;
+  followup_cooldown_days?: number;
+  followup_template?: string;
 }
 
 export interface ComplianceWordlistPayload {
@@ -1705,3 +1712,59 @@ export const refreshItemMetrics = (cookieId: string): Promise<{ success: boolean
   post(`/api/open-api/metrics/refresh/${encodeURIComponent(cookieId)}`, undefined, { timeout: 300000 });
 export const getDeliveryLinkStatuses = (cookieId: string): Promise<{ success: boolean; items: Array<{ item_id: string; status: string }> }> =>
   get(`/api/open-api/delivery-links/status/${encodeURIComponent(cookieId)}`);
+
+export interface RadarCategory {
+  id: string;
+  name: string;
+  default_keyword: string;
+  keyword_suffix: string;
+}
+
+export interface RadarItem {
+  item_id: string;
+  title: string;
+  price: number;
+  want_count: number;
+  hot_score: number;
+  pic_url: string;
+  seller_nick: string;
+  area: string;
+  cat_id: string;
+  publish_time_ms: number;
+  tags: string[];
+  item_url: string;
+  compliance: { risk_level: 'GREEN' | 'YELLOW' | 'RED'; hits: Array<{ word: string; level: string }> };
+}
+
+export const getRadarCategories = (): Promise<{ success: boolean; categories: RadarCategory[] }> =>
+  get('/api/open-api/radar/categories');
+
+export const searchRadarItems = (body: {
+  cookie_id: string;
+  keyword?: string;
+  category?: string;
+  pages?: number;
+  min_want?: number;
+  min_price?: number;
+  max_price?: number;
+  sort_by?: 'want_desc' | 'hot_score' | 'price_asc' | 'newest';
+}): Promise<{ success: boolean; query_keyword?: string; total?: number; items?: RadarItem[]; message?: string }> =>
+  openCall(() => post('/api/open-api/radar/search', body, { timeout: 60000 })) as any;
+
+export const cloneRadarItem = (body: {
+  cookie_id: string;
+  source_item_id?: string;
+  source_title: string;
+  price: number;
+  delivery_content?: string;
+  profile_id?: number | null;
+  pipeline?: PipelineConfig;
+  auto_prepare?: boolean;
+}): Promise<{ success: boolean; entry?: any; message?: string }> =>
+  openCall(() => post('/api/open-api/radar/clone', body, { timeout: 60000 })) as any;
+
+export const runFollowupCheck = (cookieId: string, dryRun = true): Promise<{ success: boolean; candidates: number; sent: number; details: any[] }> =>
+  post(`/api/open-api/followup/run/${encodeURIComponent(cookieId)}?dry_run=${dryRun ? 'true' : 'false'}`);
+
+export const getFollowupLogs = (cookieId?: string): Promise<{ success: boolean; logs: any[] }> =>
+  get('/api/open-api/followup/logs', { cookie_id: cookieId || undefined });

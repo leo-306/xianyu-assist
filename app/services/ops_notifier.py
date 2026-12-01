@@ -3,6 +3,7 @@
 import asyncio
 import json
 import time
+from weakref import WeakKeyDictionary
 
 from loguru import logger
 
@@ -14,11 +15,19 @@ class OpsNotifier:
         self.db = db
         self.cooldown_seconds = cooldown_seconds
         self._recent = {}
-        self._lock = asyncio.Lock()
+        self._locks_by_loop = WeakKeyDictionary()
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks_by_loop.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks_by_loop[loop] = lock
+        return lock
 
     async def notify(self, cookie_id, event_type, title, detail):
         key = (str(cookie_id), str(event_type))
-        async with self._lock:
+        async with self._get_lock():
             now = time.monotonic()
             if now - self._recent.get(key, 0) < self.cooldown_seconds:
                 return 0

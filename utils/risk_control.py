@@ -16,6 +16,7 @@
 import asyncio
 import time
 from typing import Dict
+from weakref import WeakKeyDictionary
 
 from loguru import logger
 
@@ -58,8 +59,25 @@ class AccountGuard:
         # 令牌桶：容量等于每分钟配额，按秒匀速补充
         self._tokens = float(self.rate_per_minute)
         self._last_refill = time.monotonic()
-        self._lock = asyncio.Lock()
-        self.request_lock = asyncio.Lock()
+        self._locks_by_loop: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
+        self._request_locks_by_loop: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
+
+    def _get_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._locks_by_loop.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks_by_loop[loop] = lock
+        return lock
+
+    @property
+    def request_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._request_locks_by_loop.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._request_locks_by_loop[loop] = lock
+        return lock
 
     # ---------------- 熔断 ----------------
 
@@ -96,7 +114,7 @@ class AccountGuard:
 
     async def acquire(self) -> None:
         """取一个令牌，不足时等待。"""
-        async with self._lock:
+        async with self._get_lock():
             while True:
                 now = time.monotonic()
                 elapsed = now - self._last_refill

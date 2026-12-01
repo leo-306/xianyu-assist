@@ -821,10 +821,40 @@ class SchedulerAccountCfg(BaseModel):
     delivery_link_check_interval_hours: int = Field(default=24, ge=12, le=720)
     auto_downshelf_dead_link: bool = False
     ops_alerts_enabled: bool = False
+    followup_enabled: bool = False
+    followup_delay_minutes: int = Field(default=20, ge=5, le=180)
+    followup_max_age_minutes: int = Field(default=90, ge=15, le=720)
+    followup_window_start: str = Field(default="09:00", pattern=r"^\d{2}:\d{2}$")
+    followup_window_end: str = Field(default="22:30", pattern=r"^\d{2}:\d{2}$")
+    followup_cooldown_days: int = Field(default=7, ge=1, le=90)
+    followup_template: str = Field(default="", max_length=200)
 
 
 class DeliveryLinkCheckIn(BaseModel):
     contents: List[str] = Field(min_length=1, max_length=100)
+
+
+class RadarSearchIn(BaseModel):
+    cookie_id: str
+    keyword: str = ""
+    category: str = "all"
+    pages: int = Field(default=2, ge=1, le=3)
+    rows_per_page: int = Field(default=20, ge=5, le=30)
+    min_want: int = Field(default=0, ge=0)
+    min_price: Optional[float] = Field(default=None, ge=0)
+    max_price: Optional[float] = Field(default=None, ge=0)
+    sort_by: Literal["want_desc", "hot_score", "price_asc", "newest"] = "want_desc"
+
+
+class RadarCloneIn(BaseModel):
+    cookie_id: str
+    source_item_id: str = ""
+    source_title: str = Field(min_length=1, max_length=120)
+    price: float = Field(gt=0)
+    delivery_content: str = ""
+    profile_id: Optional[int] = None
+    pipeline: Optional[PipelineInlineIn] = None
+    auto_prepare: bool = True
 
 
 def create_open_api_admin_router(
@@ -1046,6 +1076,68 @@ def create_open_api_admin_router(
         if not db.get_cookie(cookie_id):
             raise HTTPException(404, "账号不存在")
         return {"success": True, "items": list_delivery_link_statuses(db, cookie_id)}
+
+    @router.get("/followup/logs")
+    def followup_logs(cookie_id: Optional[str] = None, limit: int = 50, _: Dict = Depends(admin)):
+        return {"success": True, "logs": scheduler.followup_service.list_logs(cookie_id, limit=min(200, max(1, limit)))}
+
+    @router.post("/followup/run/{cookie_id}")
+    async def followup_run(cookie_id: str, dry_run: bool = False, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        cfg = scheduler.account_cfg(cookie_id)
+        rep = await scheduler.followup_service.process_account(cookie_id, cfg, dry_run=dry_run)
+        return {"success": True, **rep}
+
+    @router.get("/radar/categories")
+    def radar_categories(_: Dict = Depends(admin)):
+        from app.services.xianyu_radar import XianyuRadarService
+        return {"success": True, "categories": XianyuRadarService.categories()}
+
+    @router.post("/radar/search")
+    async def radar_search(body: RadarSearchIn, _: Dict = Depends(admin)):
+        from app.services.xianyu_radar import XianyuRadarService
+        if not db.get_cookie(body.cookie_id):
+            raise HTTPException(404, "账号不存在")
+        radar = XianyuRadarService(db, lifecycle)
+        try:
+            res = await radar.search_hot_items(
+                body.cookie_id,
+                keyword=body.keyword,
+                category=body.category,
+                pages=body.pages,
+                rows_per_page=body.rows_per_page,
+                min_want=body.min_want,
+                min_price=body.min_price,
+                max_price=body.max_price,
+                sort_by=body.sort_by,
+            )
+            return {"success": True, **res}
+        except LifecycleError as exc:
+            r = _error_response(exc)
+            return JSONResponse(status_code=r.status_code, content=json.loads(r.body))
+
+    @router.post("/radar/clone")
+    async def radar_clone(body: RadarCloneIn, background_tasks: BackgroundTasks, _: Dict = Depends(admin)):
+        if not db.get_cookie(body.cookie_id):
+            raise HTTPException(404, "账号不存在")
+        clean_title = body.source_title.strip()[:80]
+        imp = CatalogImportIn(
+            cookie_id=body.cookie_id,
+            profile_id=body.profile_id,
+            pipeline=body.pipeline,
+            auto_prepare=body.auto_prepare,
+            items=[
+                CatalogImportItem(
+                    raw_title=clean_title,
+                    price=body.price,
+                    delivery_content=body.delivery_content.strip(),
+                    description=f"参考爆款选题方向：{clean_title}（请用全新原创自然口吻改写标题、详情与封面）",
+                )
+            ],
+        )
+        results = _enqueue_catalog_import(store, db, imp, background_tasks)
+        return {"success": True, "entry": results[0] if results else None}
 
     @router.get("/gemini-bridge/status")
     async def gemini_bridge_status(_: Dict = Depends(admin)):

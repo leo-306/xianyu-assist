@@ -16,6 +16,7 @@ import random
 import time
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from weakref import WeakKeyDictionary
 
 from loguru import logger
 
@@ -33,6 +34,7 @@ from app.services.item_publisher import (
     resolve_pipeline_config,
     upgrade_catalog_gemini_cover,
 )
+from app.services.buyer_followup import BuyerFollowupService
 from app.services.open_api_store import OpenApiStore
 from app.services.item_metrics_monitor import ItemMetricsMonitor, metrics_overview
 from app.services.delivery_link_checker import refresh_delivery_rules
@@ -65,6 +67,13 @@ DEFAULT_ACCOUNT_CFG = {
     "delivery_link_check_interval_hours": 24,
     "auto_downshelf_dead_link": False,
     "ops_alerts_enabled": False,
+    "followup_enabled": False,
+    "followup_delay_minutes": 20,
+    "followup_max_age_minutes": 90,
+    "followup_window_start": "09:00",
+    "followup_window_end": "22:30",
+    "followup_cooldown_days": 7,
+    "followup_template": "",
 }
 
 
@@ -89,16 +98,25 @@ class ShelfScheduler:
         self.db, self.store, self.lifecycle = db, store, lifecycle
         self.ops_notifier = OpsNotifier(db)
         self.metrics_monitor = ItemMetricsMonitor(db, store, lifecycle, self._notify_ops)
+        self.followup_service = BuyerFollowupService(db)
         self._metrics_checked = {}
         self._delivery_checked = {}
         self.last_run: Dict[str, Any] = {}
         self.last_polish: Dict[str, Any] = self._load_polish_state()
         self._stale_checked_day: Dict[str, str] = {}
         self._next_jitter_sec: Dict[str, float] = {}
-        self._gemini_lock = asyncio.Lock()
+        self._gemini_locks_by_loop: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
         self._gemini_backoff_until: float = 0.0
         self._last_gemini_call_at: float = 0.0
         self._task: Optional[asyncio.Task] = None
+
+    def _get_gemini_lock(self) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        lock = self._gemini_locks_by_loop.get(loop)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._gemini_locks_by_loop[loop] = lock
+        return lock
 
     def _load_polish_state(self) -> Dict[str, Any]:
         try:
@@ -200,7 +218,7 @@ class ShelfScheduler:
             and time.time() >= self._gemini_backoff_until
         ):
             try:
-                async with self._gemini_lock:
+                async with self._get_gemini_lock():
                     self._last_gemini_call_at = time.time()
                     await upgrade_catalog_gemini_cover(self.store, self.db, e["id"])
                 e = self.store.get_catalog_entry(e["id"]) or e
@@ -244,9 +262,10 @@ class ShelfScheduler:
         nxt = self.store.next_gemini_pending_entry(
             cookie_id, prioritize_low_price=bool(cfg.get("prioritize_low_price"))
         )
-        if not nxt or self._gemini_lock.locked():
+        gemini_lock = self._get_gemini_lock()
+        if not nxt or gemini_lock.locked():
             return None
-        async with self._gemini_lock:
+        async with gemini_lock:
             self._last_gemini_call_at = time.time()
             try:
                 await upgrade_catalog_gemini_cover(self.store, self.db, nxt["id"])
@@ -405,6 +424,10 @@ class ShelfScheduler:
                     buf_rep = await self.replenish_gemini_buffer(cookie_id, cfg, now=now)
                     if buf_rep:
                         report[f"{cookie_id}:gemini_buffer"] = buf_rep
+                if cfg.get("followup_enabled"):
+                    fu_rep = await self.followup_service.process_account(cookie_id, cfg, now=now)
+                    if fu_rep.get("sent"):
+                        report[f"{cookie_id}:followup"] = fu_rep
                 today = (now or datetime.now()).strftime("%Y-%m-%d")
                 if cfg["stale_enabled"] and self._stale_checked_day.get(cookie_id) != today:
                     self._stale_checked_day[cookie_id] = today
