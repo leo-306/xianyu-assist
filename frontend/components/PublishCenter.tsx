@@ -30,7 +30,6 @@ import {
 import { confirmAction, notify } from '../services/feedback';
 import { AccountDetail } from '../types';
 import { SectionHeader } from './ui';
-import XianyuRadarPanel from './XianyuRadarPanel';
 
 const DEFAULT_PIPELINE: PipelineConfig = {
   compliance_mode: 'strict',
@@ -562,7 +561,7 @@ const PublishCenter: React.FC = () => {
             </div>
           )}
         />
-        <div className="divide-y divide-gray-200">
+        <div className="max-h-[560px] divide-y divide-gray-200 overflow-y-auto">
           {catalog.length === 0 && (
             <div className="p-6 text-center text-sm text-gray-500">
               待发商品池为空。点击右上角「批量上传入池」，系统将自动批量生成标题、描述与封面图并存入池中，按每日配额定时上架。
@@ -778,13 +777,6 @@ const PublishCenter: React.FC = () => {
           </div>
         )}
       </section>
-
-      <XianyuRadarPanel
-        cookieId={cookieId}
-        profileId={profileId}
-        pipeline={pipeline}
-        onCloned={() => { void loadCatalog(cookieId); }}
-      />
 
       {editEntry && createPortal(
         <div className="modal-overlay" onClick={() => setEditEntry(null)}>

@@ -3,20 +3,24 @@ import { createPortal } from 'react-dom';
 import { Check, CopyPlus, ExternalLink, Flame, Loader2, Radar, Search, X, Zap } from 'lucide-react';
 import {
   PipelineConfig,
+  PublishProfile,
   RadarCategory,
   RadarItem,
   cloneRadarItem,
+  getAccountDetails,
+  getPublishProfiles,
   getRadarCategories,
   searchRadarItems,
 } from '../services/api';
+import { AccountDetail } from '../types';
 import { notify } from '../services/feedback';
 import { SectionHeader } from './ui';
 
 interface Props {
-  cookieId: string;
-  profileId: number | null;
-  pipeline: PipelineConfig;
-  onCloned: () => void;
+  cookieId?: string;
+  profileId?: number | null;
+  pipeline?: PipelineConfig;
+  onCloned?: () => void;
 }
 
 const LEVEL_BADGE: Record<string, string> = {
@@ -30,7 +34,11 @@ const LEVEL_LABEL: Record<string, string> = {
   RED: '红·高危违禁',
 };
 
-const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCloned }) => {
+const XianyuRadarPanel: React.FC<Props> = ({ cookieId: propCookieId, profileId: propProfileId, pipeline, onCloned }) => {
+  const [accounts, setAccounts] = useState<AccountDetail[]>([]);
+  const [localCookieId, setLocalCookieId] = useState(propCookieId || '');
+  const [profiles, setProfiles] = useState<PublishProfile[]>([]);
+  const [localProfileId, setLocalProfileId] = useState<number | null>(propProfileId ?? null);
   const [categories, setCategories] = useState<RadarCategory[]>([]);
   const [category, setCategory] = useState('digital_docs');
   const [keyword, setKeyword] = useState('');
@@ -48,11 +56,32 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
   const [quickCloningId, setQuickCloningId] = useState<string | null>(null);
   const [quickClonedIds, setQuickClonedIds] = useState<Record<string, boolean>>({});
 
+  const cookieId = propCookieId || localCookieId;
+  const profileId = propProfileId !== undefined ? propProfileId : localProfileId;
+
   useEffect(() => {
     getRadarCategories()
       .then(res => setCategories(res.categories || []))
       .catch(() => {});
-  }, []);
+    if (!propCookieId) {
+      getAccountDetails()
+        .then(accs => {
+          setAccounts(accs);
+          if (accs[0]?.id) setLocalCookieId(accs[0].id);
+        })
+        .catch(() => {});
+    }
+    if (propProfileId === undefined) {
+      getPublishProfiles()
+        .then(res => {
+          const list = res.profiles || [];
+          setProfiles(list);
+          const gem = list.find(p => p.config?.cover_mode === 'gemini_raw') || list[0];
+          if (gem) setLocalProfileId(gem.id);
+        })
+        .catch(() => {});
+    }
+  }, [propCookieId, propProfileId]);
 
   const handleSearch = async () => {
     if (!cookieId) {
@@ -117,7 +146,7 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
         setQuickClonedIds(prev => ({ ...prev, [item.item_id]: true }));
         notify('已一键复刻爆款！后台正在自动改写原创标题、详情与封面，完成后停在「待补全」等你填网盘链接', 'success');
       }
-      onCloned();
+      onCloned?.();
     } finally {
       setQuickCloningId(null);
     }
@@ -154,7 +183,7 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
         st === 'blocked' ? 'warning' : 'success',
       );
       setCloneTarget(null);
-      onCloned();
+      onCloned?.();
     } finally {
       setCloning(false);
     }
@@ -168,6 +197,34 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
         icon={Radar}
       />
       <div className="space-y-3 p-4">
+        {!propCookieId && (
+          <div className="grid gap-3 md:grid-cols-2">
+            <label className="block">
+              <span className="field-label">扫描与入池账号</span>
+              <select
+                className="ios-input w-full rounded-md px-3 py-2 text-sm"
+                value={localCookieId}
+                onChange={e => setLocalCookieId(e.target.value)}
+              >
+                {accounts.map(a => (
+                  <option key={a.id} value={a.id}>{a.nickname || a.remark || a.id}</option>
+                ))}
+              </select>
+            </label>
+            <label className="block">
+              <span className="field-label">做同款默认生成预设</span>
+              <select
+                className="ios-input w-full rounded-md px-3 py-2 text-sm"
+                value={String(localProfileId ?? '')}
+                onChange={e => setLocalProfileId(e.target.value ? Number(e.target.value) : null)}
+              >
+                {profiles.map(p => (
+                  <option key={p.id} value={p.id}>{p.name}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
         <div className="grid gap-3 md:grid-cols-6">
           <label className="block">
             <span className="field-label">赛道分类</span>

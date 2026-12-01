@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import PublishCenter from './PublishCenter';
+import XianyuRadarPanel from './XianyuRadarPanel';
 import {
   Archive,
   CheckCircle2,
@@ -8,6 +9,7 @@ import {
   Link2,
   Loader2,
   PackageCheck,
+  Radar,
   Pencil,
   Play,
   RefreshCw,
@@ -56,10 +58,11 @@ import {
   SectionHeader,
 } from './ui';
 
-type TabKey = 'publish' | 'materials' | 'filters' | 'delete' | 'repairs';
+type TabKey = 'publish' | 'radar' | 'materials' | 'filters' | 'delete' | 'repairs';
 
 const tabs: Array<{ id: TabKey; label: string; icon: React.ElementType }> = [
   { id: 'publish', label: '发布中心', icon: Workflow },
+  { id: 'radar', label: '爆款雷达', icon: Radar },
   { id: 'materials', label: '素材库', icon: Archive },
   { id: 'filters', label: '筛选规则', icon: Search },
   { id: 'delete', label: '低曝光下架/重发', icon: Trash2 },
@@ -438,6 +441,7 @@ const ProductAutomation: React.FC = () => {
       />
 
       {activeTab === 'publish' && <PublishCenter />}
+      {activeTab === 'radar' && <XianyuRadarPanel />}
 
       {activeTab === 'materials' && (
         <section className="space-y-4">
