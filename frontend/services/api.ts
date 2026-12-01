@@ -1599,7 +1599,7 @@ export interface CatalogEntry {
   cover_source?: string;
   prepared_at?: string | null;
   compliance_level: 'GREEN' | 'YELLOW' | 'RED';
-  status: 'preparing' | 'ready' | 'published' | 'failed' | 'blocked';
+  status: 'preparing' | 'preparing_draft' | 'draft' | 'ready' | 'published' | 'failed' | 'blocked';
   item_id: string | null;
   error: string;
   created_at: string;
@@ -1679,7 +1679,10 @@ export const importCatalog = (data: {
   post('/api/open-api/catalog/import', data);
 export const getCatalogCover = (id: number): Promise<{ success: boolean; cover_base64: string | null }> =>
   get(`/api/open-api/catalog/${id}/cover`);
-export const updateCatalogPrepared = (id: number, data: { prepared_title: string; prepared_description: string; price?: number }) =>
+export const updateCatalogPrepared = (
+  id: number,
+  data: { prepared_title: string; prepared_description: string; price?: number; delivery_content?: string; status?: 'draft' | 'ready' },
+) =>
   put(`/api/open-api/catalog/${id}`, data);
 export const deleteCatalogEntry = (id: number) => del(`/api/open-api/catalog/${id}`);
 export const previewCatalogEntry = (
@@ -1760,7 +1763,8 @@ export const cloneRadarItem = (body: {
   profile_id?: number | null;
   pipeline?: PipelineConfig;
   auto_prepare?: boolean;
-}): Promise<{ success: boolean; entry?: any; message?: string }> =>
+  quick_clone?: boolean;
+}): Promise<{ success: boolean; needs_completion?: boolean; entry?: any; message?: string }> =>
   openCall(() => post('/api/open-api/radar/clone', body, { timeout: 60000 })) as any;
 
 export const runFollowupCheck = (cookieId: string, dryRun = true): Promise<{ success: boolean; candidates: number; sent: number; details: any[] }> =>

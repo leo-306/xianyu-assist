@@ -256,17 +256,19 @@ async def pregenerate_catalog_entry(
     cover_path = e.get("prepared_cover_path") or ""
     if res.cover_image_bytes:
         cover_path = save_prepared_cover(entry_id, res.cover_image_bytes)
+    final_status = "draft" if e.get("status") in ("preparing_draft", "draft") else "ready"
     store.save_catalog_prepared(
         entry_id,
         res.final_title,
         res.final_description,
         cover_path,
         res.compliance["risk_level"],
-        "ready",
+        final_status,
         cover_source=res.cover_source,
     )
     return {
         "entry_id": entry_id,
+        "status": final_status,
         "prepared_title": res.final_title,
         "prepared_description": res.final_description,
         "prepared_cover_path": cover_path,

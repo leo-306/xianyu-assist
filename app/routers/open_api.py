@@ -723,6 +723,8 @@ class CatalogUpdateIn(BaseModel):
     prepared_title: str = Field(min_length=1, max_length=60)
     prepared_description: str = ""
     price: Optional[float] = Field(default=None, gt=0)
+    delivery_content: Optional[str] = None
+    status: Optional[Literal["draft", "ready"]] = None
 
 
 async def _bg_prepare_catalog_batch(
@@ -855,6 +857,7 @@ class RadarCloneIn(BaseModel):
     profile_id: Optional[int] = None
     pipeline: Optional[PipelineInlineIn] = None
     auto_prepare: bool = True
+    quick_clone: bool = False
 
 
 def create_open_api_admin_router(
@@ -934,7 +937,14 @@ def create_open_api_admin_router(
 
     @router.put("/catalog/{entry_id}")
     def catalog_update(entry_id: int, body: CatalogUpdateIn, _: Dict = Depends(admin)):
-        if not store.update_catalog_prepared_text(entry_id, body.prepared_title, body.prepared_description, body.price):
+        if not store.update_catalog_prepared_text(
+            entry_id,
+            body.prepared_title,
+            body.prepared_description,
+            body.price,
+            body.delivery_content,
+            body.status,
+        ):
             raise HTTPException(404, "条目不存在")
         return {"success": True}
 
@@ -999,7 +1009,7 @@ def create_open_api_admin_router(
         e = store.get_catalog_entry(entry_id)
         if not e:
             raise HTTPException(404, "条目不存在")
-        if e["status"] not in ("ready", "failed"):
+        if e["status"] not in ("ready", "draft", "failed"):
             raise HTTPException(409, f"当前状态 {e['status']} 不可发布")
         prof_id = body.profile_id if (body and body.profile_id is not None) else e["profile_id"]
         inline_pipe = body.pipeline.model_dump(exclude_unset=True) if (body and body.pipeline) else None
@@ -1122,22 +1132,52 @@ def create_open_api_admin_router(
         if not db.get_cookie(body.cookie_id):
             raise HTTPException(404, "账号不存在")
         clean_title = body.source_title.strip()[:80]
-        imp = CatalogImportIn(
-            cookie_id=body.cookie_id,
-            profile_id=body.profile_id,
-            pipeline=body.pipeline,
-            auto_prepare=body.auto_prepare,
-            items=[
-                CatalogImportItem(
-                    raw_title=clean_title,
-                    price=body.price,
-                    delivery_content=body.delivery_content.strip(),
-                    description=f"参考爆款选题方向：{clean_title}（请用全新原创自然口吻改写标题、详情与封面）",
+        source_desc = ""
+        if body.source_item_id:
+            try:
+                raw_detail = await lifecycle.mtop(
+                    body.cookie_id, "mtop.taobao.idle.pc.detail", "1.0", {"itemId": str(body.source_item_id)}
                 )
-            ],
+                item_do = raw_detail.get("itemDO") if isinstance(raw_detail.get("itemDO"), dict) else {}
+                source_desc = str(item_do.get("desc") or "").strip()[:300]
+            except Exception:
+                source_desc = ""
+
+        ref_note = (
+            f"参考爆款卖点方向：{source_desc or clean_title}（请用全新原创自然口吻改写标题、详情与封面，勿照搬原文）"
         )
-        results = _enqueue_catalog_import(store, db, imp, background_tasks)
-        return {"success": True, "entry": results[0] if results else None}
+        checker = ComplianceChecker.from_settings(db)
+        rep = checker.check(clean_title, ref_note, mode="strict")
+        inline_pipe = body.pipeline.model_dump(exclude_unset=True) if body.pipeline else None
+        needs_completion = bool(body.quick_clone and not body.delivery_content.strip())
+        if rep.risk_level == "RED":
+            status = "blocked"
+        elif body.auto_prepare:
+            status = "preparing_draft" if needs_completion else "preparing"
+        else:
+            status = "draft" if needs_completion else "ready"
+
+        eid = store.add_catalog_entry(
+            body.cookie_id,
+            clean_title,
+            body.price,
+            body.delivery_content.strip(),
+            "",
+            ref_note,
+            body.profile_id,
+            rep.risk_level,
+            status,
+            pipeline=inline_pipe,
+        )
+        if status in ("preparing", "preparing_draft"):
+            background_tasks.add_task(
+                _bg_prepare_catalog_batch, store, db, body.cookie_id, [eid], body.profile_id, inline_pipe
+            )
+        return {
+            "success": True,
+            "needs_completion": needs_completion,
+            "entry": {"id": eid, "raw_title": clean_title, "status": status, "compliance": rep.to_dict()},
+        }
 
     @router.get("/gemini-bridge/status")
     async def gemini_bridge_status(_: Dict = Depends(admin)):

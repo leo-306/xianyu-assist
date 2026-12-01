@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarClock, CheckCircle2, Eye, FileUp, Image as ImageIcon, Loader2, RefreshCw, Rocket, Save, ShieldAlert, Sparkles, Trash2, X } from 'lucide-react';
+import { CalendarClock, CheckCircle2, Eye, FileUp, Image as ImageIcon, Loader2, Pencil, RefreshCw, Rocket, Save, ShieldAlert, Sparkles, Trash2, X } from 'lucide-react';
 import {
   CatalogEntry,
   PipelineConfig,
@@ -24,6 +24,7 @@ import {
   runShelfSchedulerTick,
   saveComplianceWordlist,
   saveShelfScheduler,
+  updateCatalogPrepared,
 } from '../services/api';
 import { confirmAction, notify } from '../services/feedback';
 import { AccountDetail } from '../types';
@@ -47,6 +48,8 @@ const LEVEL_TEXT: Record<string, string> = { GREEN: '绿·可上架', YELLOW: '�
 
 const STATUS_TEXT: Record<string, string> = {
   preparing: '后台生成图文入池中…',
+  preparing_draft: '爆款复刻生成中…',
+  draft: '待补全·暂不上架',
   ready: '已入池·待定时上架',
   published: '已上架',
   failed: '异常待处理',
@@ -95,6 +98,12 @@ const PublishCenter: React.FC = () => {
   const [busyId, setBusyId] = useState<number | null>(null);
   const [importing, setImporting] = useState(false);
   const [preview, setPreview] = useState<{ id: number; title: string; desc: string; cover?: string; level: string; warnings: string[] } | null>(null);
+  const [editEntry, setEditEntry] = useState<CatalogEntry | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDesc, setEditDesc] = useState('');
+  const [editPrice, setEditPrice] = useState('');
+  const [editDelivery, setEditDelivery] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [sched, setSched] = useState<SchedulerAccountConfig | null>(null);
   const [schedLast, setSchedLast] = useState<Record<string, any>>({});
   const [polishLast, setPolishLast] = useState<Record<string, any>>({});
@@ -152,7 +161,10 @@ const PublishCenter: React.FC = () => {
   }, []);
 
   // 当池中有条目正在后台生成标题/正文/封面图时，每 3 秒自动刷新状态
-  const hasPreparing = useMemo(() => catalog.some(c => c.status === 'preparing'), [catalog]);
+  const hasPreparing = useMemo(
+    () => catalog.some(c => c.status === 'preparing' || c.status === 'preparing_draft'),
+    [catalog],
+  );
   useEffect(() => {
     if (!hasPreparing) return undefined;
     const timer = window.setInterval(() => {
@@ -287,6 +299,45 @@ const PublishCenter: React.FC = () => {
     await loadCatalog();
   };
 
+  const openEditModal = (entry: CatalogEntry) => {
+    setEditEntry(entry);
+    setEditTitle(entry.prepared_title || entry.raw_title);
+    setEditDesc(entry.prepared_description || entry.description || '');
+    setEditPrice(String(entry.price || 0.99));
+    setEditDelivery(entry.delivery_content || '');
+  };
+
+  const handleSaveEdit = async (targetStatus: 'draft' | 'ready') => {
+    if (!editEntry) return;
+    const priceNum = Number(editPrice);
+    if (!editTitle.trim() || !Number.isFinite(priceNum) || priceNum <= 0) {
+      notify('请填写有效的商品标题与售价', 'error');
+      return;
+    }
+    setSavingEdit(true);
+    try {
+      await updateCatalogPrepared(editEntry.id, {
+        prepared_title: editTitle.trim(),
+        prepared_description: editDesc.trim(),
+        price: priceNum,
+        delivery_content: editDelivery.trim(),
+        status: targetStatus,
+      });
+      notify(
+        targetStatus === 'ready'
+          ? '已补全保存并转入待发池，将按每日配额自动排期上架！'
+          : '已保存为待补全草稿（暂不自动上架）',
+        'success',
+      );
+      setEditEntry(null);
+      await loadCatalog();
+    } catch {
+      notify('保存失败，请检查字段格式', 'error');
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
   const saveProfile = async () => {
     if (!profileName.trim()) { notify('请填写预设名称', 'error'); return; }
     try {
@@ -337,9 +388,10 @@ const PublishCenter: React.FC = () => {
 
   const aiUsed = pipeline.title_mode === 'ai' || pipeline.description_mode === 'ai' || pipeline.cover_mode === 'ai_card' || pipeline.cover_mode === 'gemini_raw';
   const readyCount = catalog.filter(c => c.status === 'ready').length;
+  const draftCount = catalog.filter(c => c.status === 'draft').length;
   const geminiReadyCount = catalog.filter(c => c.status === 'ready' && c.cover_source === 'gemini_ready').length;
   const geminiPendingCount = catalog.filter(c => c.status === 'ready' && c.cover_source === 'gemini_pending').length;
-  const preparingCount = catalog.filter(c => c.status === 'preparing').length;
+  const preparingCount = catalog.filter(c => c.status === 'preparing' || c.status === 'preparing_draft').length;
   const publishedCount = catalog.filter(c => c.status === 'published').length;
 
   return (
@@ -477,7 +529,7 @@ const PublishCenter: React.FC = () => {
 
       <section className="section-panel">
         <SectionHeader
-          title={`待发预设商品池（待发 ${readyCount}${preparingCount ? ` · 生成中 ${preparingCount}` : ''} · Gemini海报就绪 ${geminiReadyCount}/${s.gemini_cover_buffer ?? 8}${geminiPendingCount ? ` · 排队待升级 ${geminiPendingCount}` : ''} · 已上架 ${publishedCount}）`}
+          title={`待发预设商品池（待发 ${readyCount}${draftCount ? ` · 待补全 ${draftCount}` : ''}${preparingCount ? ` · 生成中 ${preparingCount}` : ''} · Gemini海报就绪 ${geminiReadyCount}/${s.gemini_cover_buffer ?? 8}${geminiPendingCount ? ` · 排队待升级 ${geminiPendingCount}` : ''} · 已上架 ${publishedCount}）`}
           description="批量上传商品后，系统立即预生成全部标题与文案；若启用 Gemini 海报封面，仅维持缓冲水位线数量提前生图，每天发掉几件再慢速补几张，省额度且断连自动降级不卡壳。"
           icon={Rocket}
           actions={(
@@ -512,7 +564,8 @@ const PublishCenter: React.FC = () => {
                   <span className="font-semibold text-gray-900">{e.prepared_title || e.raw_title}</span>
                   <span className={`rounded px-1.5 py-0.5 text-xs ${LEVEL_STYLE[e.compliance_level]}`}>{LEVEL_TEXT[e.compliance_level]}</span>
                   <span className={`rounded px-1.5 py-0.5 text-xs ${
-                    e.status === 'preparing' ? 'bg-amber-50 text-amber-700' :
+                    e.status === 'preparing' || e.status === 'preparing_draft' ? 'bg-amber-50 text-amber-700' :
+                    e.status === 'draft' ? 'bg-orange-100 text-orange-800 font-medium' :
                     e.status === 'ready' ? 'bg-emerald-50 text-emerald-700' :
                     e.status === 'published' ? 'bg-gray-100 text-gray-600' : 'bg-red-50 text-red-600'
                   }`}>
@@ -548,16 +601,27 @@ const PublishCenter: React.FC = () => {
                 {e.item_id && <p className="mt-0.5 text-xs text-gray-400">线上商品 ID: {e.item_id}</p>}
               </div>
               <div className="flex items-center gap-1.5">
-                {e.status === 'preparing' && (
+                {(e.status === 'preparing' || e.status === 'preparing_draft') && (
                   <span className="flex items-center gap-1 text-xs text-amber-700">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />生成中
                   </span>
                 )}
-                {(e.status === 'ready' || e.status === 'failed') && (
+                {(e.status === 'draft' || e.status === 'ready' || e.status === 'failed') && (
                   <>
+                    <button
+                      type="button"
+                      disabled={busyId === e.id}
+                      onClick={() => openEditModal(e)}
+                      className={`flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs ${
+                        e.status === 'draft' ? 'bg-orange-500 text-white hover:bg-orange-600 font-medium' : 'ios-btn-secondary'
+                      }`}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      {e.status === 'draft' ? '补全资料' : '编辑'}
+                    </button>
                     <button type="button" disabled={busyId === e.id} onClick={() => void handleViewPrepared(e)} className="ios-btn-secondary flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs">
                       {busyId === e.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Eye className="h-3.5 w-3.5" />}
-                      {e.prepared_title ? '查看预制图文' : '生成预制图文'}
+                      {e.prepared_title ? '查看图文' : '生成图文'}
                     </button>
                     <button type="button" disabled={busyId === e.id} onClick={() => void handleRegenerate(e)} className="ios-btn-secondary flex items-center gap-1 rounded-md px-2 py-1.5 text-xs" title="按顶部当前开关重新生成">
                       <RefreshCw className="h-3.5 w-3.5" />重生成
@@ -685,6 +749,58 @@ const PublishCenter: React.FC = () => {
         pipeline={pipeline}
         onCloned={() => { void loadCatalog(cookieId); }}
       />
+
+      {editEntry && (
+        <div className="modal-overlay">
+          <div className="modal-container modal-container-lg">
+            <div className="modal-header flex items-center justify-between gap-4">
+              <div>
+                <h3 className="text-lg font-bold text-gray-900">补全 / 编辑复刻商品资料（条目 #{editEntry.id}）</h3>
+                <p className="mt-1 text-xs text-gray-500">AI 已帮你生成原创标题、详情与封面；补齐网盘发货链接后点「保存并转入待发池」，调度器就会按配额自动上架。</p>
+              </div>
+              <button type="button" onClick={() => setEditEntry(null)} className="rounded p-2 text-gray-500 hover:bg-gray-100" aria-label="关闭">
+                <X className="h-5 w-5" />
+              </button>
+            </div>
+            <div className="modal-body space-y-3">
+              <div className="grid gap-3 md:grid-cols-4">
+                <label className="block md:col-span-3">
+                  <span className="field-label">商品标题（≤30字搜索权重更佳）</span>
+                  <input type="text" className="ios-input w-full rounded-md px-3 py-2 text-sm" value={editTitle} onChange={e => setEditTitle(e.target.value)} />
+                </label>
+                <label className="block">
+                  <span className="field-label">售价（元）</span>
+                  <input type="number" step="0.01" min="0.01" className="ios-input w-full rounded-md px-3 py-2 text-sm" value={editPrice} onChange={e => setEditPrice(e.target.value)} />
+                </label>
+              </div>
+              <label className="block">
+                <span className="field-label">商品详情文案</span>
+                <textarea rows={4} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={editDesc} onChange={e => setEditDesc(e.target.value)} />
+              </label>
+              <label className="block">
+                <span className="field-label font-semibold text-orange-700">自动发货内容 / 网盘链接与提取码（拍下自动秒发）</span>
+                <textarea
+                  rows={3}
+                  className="ios-input w-full rounded-md border-orange-200 px-3 py-2 text-sm"
+                  placeholder="例如：百度网盘 https://pan.baidu.com/s/xxx 提取码 8888"
+                  value={editDelivery}
+                  onChange={e => setEditDelivery(e.target.value)}
+                />
+              </label>
+            </div>
+            <div className="modal-footer flex justify-end gap-2">
+              <button type="button" onClick={() => setEditEntry(null)} className="ios-btn-secondary rounded-md px-4 py-2 text-sm">取消</button>
+              <button type="button" disabled={savingEdit} onClick={() => void handleSaveEdit('draft')} className="ios-btn-secondary rounded-md px-4 py-2 text-sm">
+                仅保存为草稿
+              </button>
+              <button type="button" disabled={savingEdit} onClick={() => void handleSaveEdit('ready')} className="ios-btn-primary flex items-center gap-1.5 rounded-md px-4 py-2 text-sm">
+                {savingEdit ? <Loader2 className="h-4 w-4 animate-spin" /> : <Save className="h-4 w-4" />}
+                保存并转入待发池（自动排期上架）
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {showImportModal && (
         <div className="modal-overlay">

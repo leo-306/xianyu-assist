@@ -341,21 +341,30 @@ class OpenApiStore:
             return self._cat_row(r) if r else None
 
     def update_catalog_prepared_text(
-        self, entry_id: int, prepared_title: str, prepared_description: str, price: Optional[float] = None
+        self,
+        entry_id: int,
+        prepared_title: str,
+        prepared_description: str,
+        price: Optional[float] = None,
+        delivery_content: Optional[str] = None,
+        status: Optional[str] = None,
     ) -> bool:
         self.ensure_tables()
+        sets = ["prepared_title=?", "prepared_description=?"]
+        params: list = [prepared_title, prepared_description]
+        if price is not None:
+            sets.append("price=?")
+            params.append(float(price))
+        if delivery_content is not None:
+            sets.append("delivery_content=?")
+            params.append(delivery_content)
+        if status in ("draft", "ready"):
+            sets.append("status=?")
+            params.append(status)
+        params.append(entry_id)
         with self.db.lock:
             c = self.db.conn.cursor()
-            if price is not None:
-                c.execute(
-                    "UPDATE product_catalog SET prepared_title=?, prepared_description=?, price=? WHERE id=?",
-                    (prepared_title, prepared_description, float(price), entry_id),
-                )
-            else:
-                c.execute(
-                    "UPDATE product_catalog SET prepared_title=?, prepared_description=? WHERE id=?",
-                    (prepared_title, prepared_description, entry_id),
-                )
+            c.execute(f"UPDATE product_catalog SET {', '.join(sets)} WHERE id=?", tuple(params))
             self.db.conn.commit()
             return c.rowcount > 0
 

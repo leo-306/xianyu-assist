@@ -115,3 +115,37 @@ class XianyuRadarTests(unittest.TestCase):
         rows = self.store.list_catalog("acc1", "ready")
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["price"], 0.99)
+
+    def test_quick_clone_holds_in_draft_until_user_completes_and_promotes(self):
+        r = self.client.post("/api/open-api/radar/clone", json={
+            "cookie_id": "acc1",
+            "source_item_id": "1001",
+            "source_title": "小学生练字字帖电子版可打印",
+            "price": 1.99,
+            "delivery_content": "",
+            "pipeline": {"title_mode": "template", "description_mode": "template", "cover_mode": "template_card"},
+            "auto_prepare": True,
+            "quick_clone": True,
+        })
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["needs_completion"])
+        eid = r.json()["entry"]["id"]
+        # 后台预生成完成后停留在 draft（待补全），绝不会被调度器误上架
+        entry = self.store.get_catalog_entry(eid)
+        self.assertEqual(entry["status"], "draft")
+        self.assertTrue(entry["prepared_title"].endswith("学习参考资料"))
+        self.assertEqual(self.store.list_catalog("acc1", "ready"), [])
+
+        # 用户补齐网盘链接并确认转入待发池
+        upd = self.client.put(f"/api/open-api/catalog/{eid}", json={
+            "prepared_title": "小学生田字格练字字帖电子版可打印",
+            "prepared_description": "已补齐完整说明",
+            "price": 0.99,
+            "delivery_content": "百度网盘 https://pan.baidu.com/s/new 提取码 9999",
+            "status": "ready",
+        })
+        self.assertEqual(upd.status_code, 200, upd.text)
+        promoted = self.store.get_catalog_entry(eid)
+        self.assertEqual(promoted["status"], "ready")
+        self.assertEqual(promoted["price"], 0.99)
+        self.assertIn("提取码 9999", promoted["delivery_content"])

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CopyPlus, ExternalLink, Flame, Loader2, Radar, Search, X } from 'lucide-react';
+import { Check, CopyPlus, ExternalLink, Flame, Loader2, Radar, Search, X, Zap } from 'lucide-react';
 import {
   PipelineConfig,
   RadarCategory,
@@ -44,6 +44,8 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
   const [clonePrice, setClonePrice] = useState('1.99');
   const [cloneDelivery, setCloneDelivery] = useState('');
   const [cloning, setCloning] = useState(false);
+  const [quickCloningId, setQuickCloningId] = useState<string | null>(null);
+  const [quickClonedIds, setQuickClonedIds] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     getRadarCategories()
@@ -85,6 +87,39 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
     setCloneTitle(item.title.slice(0, 60));
     setClonePrice(String(Math.max(0.99, item.price || 1.99)));
     setCloneDelivery('');
+  };
+
+  const handleQuickClone = async (item: RadarItem) => {
+    if (!cookieId) return;
+    setQuickCloningId(item.item_id);
+    try {
+      const suggestedPrice = Math.max(0.99, Number((item.price || 1.99).toFixed(2)));
+      const res = await cloneRadarItem({
+        cookie_id: cookieId,
+        source_item_id: item.item_id,
+        source_title: item.title.slice(0, 80),
+        price: suggestedPrice,
+        delivery_content: '',
+        profile_id: profileId,
+        pipeline,
+        auto_prepare: true,
+        quick_clone: true,
+      });
+      if (!res.success) {
+        notify(res.message || '一键做爆款失败', 'error');
+        return;
+      }
+      const st = res.entry?.status;
+      if (st === 'blocked') {
+        notify('该商品触发红线违禁词，已自动拦截保护账号', 'warning');
+      } else {
+        setQuickClonedIds(prev => ({ ...prev, [item.item_id]: true }));
+        notify('已一键复刻爆款！后台正在自动改写原创标题、详情与封面，完成后停在「待补全」等你填网盘链接', 'success');
+      }
+      onCloned();
+    } finally {
+      setQuickCloningId(null);
+    }
   };
 
   const handleCloneSubmit = async () => {
@@ -245,11 +280,32 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId, profileId, pipeline, onCl
                       </a>
                       <button
                         type="button"
+                        disabled={it.compliance?.risk_level === 'RED' || quickCloningId === it.item_id}
+                        onClick={() => void handleQuickClone(it)}
+                        className={`inline-flex items-center gap-1 rounded px-2 py-1 text-xs font-medium disabled:opacity-40 ${
+                          quickClonedIds[it.item_id]
+                            ? 'bg-emerald-50 text-emerald-700'
+                            : 'ios-btn-primary'
+                        }`}
+                        title="零输入一键复刻：自动抓取爆款卖点生成原创标题、文案与新封面，生成后停在待补全等你填网盘"
+                      >
+                        {quickCloningId === it.item_id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : quickClonedIds[it.item_id] ? (
+                          <Check className="h-3 w-3" />
+                        ) : (
+                          <Zap className="h-3 w-3" />
+                        )}
+                        {quickClonedIds[it.item_id] ? '已复刻待补全' : '一键做爆款'}
+                      </button>
+                      <button
+                        type="button"
                         disabled={it.compliance?.risk_level === 'RED'}
                         onClick={() => openCloneModal(it)}
-                        className="ios-btn-primary inline-flex items-center gap-1 rounded px-2 py-1 text-xs disabled:opacity-40"
+                        className="ios-btn-secondary inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-xs disabled:opacity-40"
+                        title="立即填写售价和网盘后直接入待发池"
                       >
-                        <CopyPlus className="h-3 w-3" />做同款入池
+                        <CopyPlus className="h-3 w-3" />自定义
                       </button>
                     </div>
                   </div>
