@@ -149,3 +149,38 @@ class XianyuRadarTests(unittest.TestCase):
         self.assertEqual(promoted["status"], "ready")
         self.assertEqual(promoted["price"], 0.99)
         self.assertIn("提取码 9999", promoted["delivery_content"])
+
+    def test_radar_export_excel_contains_headers_and_rows(self):
+        import io
+        from openpyxl import load_workbook
+
+        r = self.client.post("/api/open-api/radar/export", json={
+            "query_keyword": "电子资料 学习笔记",
+            "items": [
+                {
+                    "item_id": "1001",
+                    "title": "全新现货电路 第6版资料套装",
+                    "price": 14.9,
+                    "want_count": 459,
+                    "hot_score": 520.5,
+                    "item_url": "https://www.goofish.com/item?id=1001",
+                    "pic_url": "https://img.alicdn.com/1001.jpg",
+                    "seller_nick": "上岸资料",
+                    "area": "湖南",
+                    "tags": ["包邮"],
+                    "compliance": {"risk_level": "GREEN"},
+                }
+            ],
+        })
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("spreadsheetml.sheet", r.headers["content-type"])
+        wb = load_workbook(io.BytesIO(r.content))
+        ws = wb.active
+        headers = [ws.cell(row=1, column=i).value for i in range(1, 15)]
+        self.assertIn("标题", headers)
+        self.assertIn("闲鱼链接", headers)
+        self.assertIn("售价(元)", headers)
+        self.assertIn("在线资源地址", headers)
+        self.assertIn("提取码", headers)
+        self.assertEqual(ws.cell(row=2, column=2).value, "全新现货电路 第6版资料套装")
+        self.assertEqual(ws.cell(row=2, column=7).value, "https://www.goofish.com/item?id=1001")

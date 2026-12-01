@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, CopyPlus, ExternalLink, Flame, Loader2, Radar, Search, X, Zap } from 'lucide-react';
+import { Check, CopyPlus, Download, ExternalLink, Flame, Loader2, Radar, Search, X, Zap } from 'lucide-react';
 import {
   PipelineConfig,
   PublishProfile,
   RadarCategory,
   RadarItem,
   cloneRadarItem,
+  exportRadarExcel,
   getAccountDetails,
   getPublishProfiles,
   getRadarCategories,
@@ -55,6 +56,7 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId: propCookieId, profileId: 
   const [cloning, setCloning] = useState(false);
   const [quickCloningId, setQuickCloningId] = useState<string | null>(null);
   const [quickClonedIds, setQuickClonedIds] = useState<Record<string, boolean>>({});
+  const [exporting, setExporting] = useState(false);
 
   const cookieId = propCookieId || localCookieId;
   const profileId = propProfileId !== undefined ? propProfileId : localProfileId;
@@ -289,8 +291,31 @@ const XianyuRadarPanel: React.FC<Props> = ({ cookieId: propCookieId, profileId: 
         </div>
 
         {lastQuery && (
-          <div className="text-xs text-gray-500">
-            本次扫描词：<span className="font-semibold text-gray-800">{lastQuery}</span>，共筛出 <span className="font-semibold text-gray-800">{items.length}</span> 件商品
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-gray-500">
+            <div>
+              本次扫描词：<span className="font-semibold text-gray-800">{lastQuery}</span>，共筛出 <span className="font-semibold text-gray-800">{items.length}</span> 件商品
+            </div>
+            {items.length > 0 && (
+              <button
+                type="button"
+                disabled={exporting}
+                onClick={async () => {
+                  setExporting(true);
+                  try {
+                    await exportRadarExcel(lastQuery, items);
+                    notify(`已导出 ${items.length} 条爆款商品为 Excel（含在线资源地址与提取码回填列）`, 'success');
+                  } catch (e: any) {
+                    notify(e?.message || '导出 Excel 失败', 'error');
+                  } finally {
+                    setExporting(false);
+                  }
+                }}
+                className="ios-btn-secondary flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium text-emerald-700"
+              >
+                {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
+                {exporting ? '正在导出…' : '导出 Excel（.xlsx）'}
+              </button>
+            )}
           </div>
         )}
 

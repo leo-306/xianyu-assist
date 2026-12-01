@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import random
 import re
 import time
@@ -203,3 +204,78 @@ class XianyuRadarService:
             "total": len(items),
             "items": items,
         }
+
+
+def export_radar_items_xlsx(items: List[Dict[str, Any]], query_keyword: str = "") -> bytes:
+    """将爆款雷达扫描结果导出为标准 Excel（.xlsx），预留『在线资源地址』『提取码』列方便 Agent 回填。"""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Font, PatternFill
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "闲鱼爆款雷达"
+
+    headers = [
+        ("商品ID", 18),
+        ("标题", 48),
+        ("售价(元)", 11),
+        ("想要数", 10),
+        ("综合热度", 11),
+        ("合规等级", 11),
+        ("闲鱼链接", 42),
+        ("封面图链接", 40),
+        ("卖家昵称", 18),
+        ("地区", 12),
+        ("标签", 20),
+        ("在线资源地址", 36),
+        ("提取码", 12),
+        ("备注", 24),
+    ]
+    header_fill = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+    header_font = Font(bold=True, color="1F2937")
+
+    for col_idx, (label, width) in enumerate(headers, start=1):
+        cell = ws.cell(row=1, column=col_idx, value=label)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(vertical="center")
+        ws.column_dimensions[cell.column_letter].width = width
+
+    link_font = Font(color="2563EB", underline="single")
+    for row_idx, it in enumerate(items, start=2):
+        comp = it.get("compliance") if isinstance(it.get("compliance"), dict) else {}
+        risk = str(comp.get("risk_level") or it.get("compliance_level") or "GREEN")
+        tags = it.get("tags") or []
+        tags_str = ", ".join(str(t) for t in tags) if isinstance(tags, list) else str(tags)
+        item_url = str(it.get("item_url") or "")
+        if not item_url and it.get("item_id"):
+            item_url = f"https://www.goofish.com/item?id={it['item_id']}"
+
+        row_vals = [
+            str(it.get("item_id") or ""),
+            str(it.get("title") or ""),
+            float(it.get("price") or 0),
+            int(it.get("want_count") or 0),
+            float(it.get("hot_score") or 0),
+            risk,
+            item_url,
+            str(it.get("pic_url") or ""),
+            str(it.get("seller_nick") or ""),
+            str(it.get("area") or ""),
+            tags_str,
+            "",
+            "",
+            f"扫描词:{query_keyword}" if query_keyword else "",
+        ]
+        for col_idx, val in enumerate(row_vals, start=1):
+            c = ws.cell(row=row_idx, column=col_idx, value=val)
+            if col_idx == 7 and item_url.startswith("http"):
+                c.hyperlink = item_url
+                c.font = link_font
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:N{max(1, len(items) + 1)}"
+
+    buf = io.BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

@@ -860,6 +860,11 @@ class RadarCloneIn(BaseModel):
     quick_clone: bool = False
 
 
+class RadarExportIn(BaseModel):
+    query_keyword: str = ""
+    items: List[Dict[str, Any]] = Field(min_length=1, max_length=500)
+
+
 def create_open_api_admin_router(
     db,
     store: OpenApiStore,
@@ -1178,6 +1183,21 @@ def create_open_api_admin_router(
             "needs_completion": needs_completion,
             "entry": {"id": eid, "raw_title": clean_title, "status": status, "compliance": rep.to_dict()},
         }
+
+    @router.post("/radar/export")
+    def radar_export(body: RadarExportIn, _: Dict = Depends(admin)):
+        from datetime import datetime
+        from fastapi.responses import Response
+        from app.services.xianyu_radar import export_radar_items_xlsx
+
+        xlsx_bytes = export_radar_items_xlsx(body.items, query_keyword=body.query_keyword)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = f"xianyu_radar_{ts}.xlsx"
+        return Response(
+            content=xlsx_bytes,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
 
     @router.get("/gemini-bridge/status")
     async def gemini_bridge_status(_: Dict = Depends(admin)):

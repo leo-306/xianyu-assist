@@ -1767,6 +1767,30 @@ export const cloneRadarItem = (body: {
 }): Promise<{ success: boolean; needs_completion?: boolean; entry?: any; message?: string }> =>
   openCall(() => post('/api/open-api/radar/clone', body, { timeout: 60000 })) as any;
 
+export const exportRadarExcel = async (queryKeyword: string, items: RadarItem[]): Promise<void> => {
+  const token = getAuthToken();
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const resp = await fetch('/api/open-api/radar/export', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ query_keyword: queryKeyword, items }),
+  });
+  if (!resp.ok) {
+    throw new Error(`导出失败 (HTTP ${resp.status})`);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const ts = new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+  a.href = url;
+  a.download = `闲鱼爆款雷达_${(queryKeyword || '导出').slice(0, 16)}_${ts}.xlsx`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+};
+
 export const runFollowupCheck = (cookieId: string, dryRun = true): Promise<{ success: boolean; candidates: number; sent: number; details: any[] }> =>
   post(`/api/open-api/followup/run/${encodeURIComponent(cookieId)}?dry_run=${dryRun ? 'true' : 'false'}`);
 
