@@ -107,6 +107,7 @@ class ShelfScheduler:
         self._next_jitter_sec: Dict[str, float] = {}
         self._gemini_locks_by_loop: "WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock]" = WeakKeyDictionary()
         self._gemini_backoff_until: float = 0.0
+        self._gemini_consecutive_failures: int = 0
         self._last_gemini_call_at: float = 0.0
         self._task: Optional[asyncio.Task] = None
 
@@ -269,6 +270,7 @@ class ShelfScheduler:
             self._last_gemini_call_at = time.time()
             try:
                 await upgrade_catalog_gemini_cover(self.store, self.db, nxt["id"])
+                self._gemini_consecutive_failures = 0
                 new_cnt = self.store.count_gemini_ready(cookie_id)
                 logger.info(
                     f"Gemini 封面缓冲池已补充 #{nxt['id']}（当前水位 {new_cnt}/{buffer_limit}）"
@@ -279,9 +281,27 @@ class ShelfScheduler:
                 logger.debug(f"本机 auto-chat 未在线，Gemini 缓冲补充暂停 15 分钟: {exc}")
                 return {"deferred": str(exc)}
             except GeminiCoverError as exc:
-                self._gemini_backoff_until = time.time() + 900
-                logger.warning(f"补充 Gemini 封面 #{nxt['id']} 单次未完成（15 分钟冷却，不连环重试）: {exc}")
-                return {"retry_later": str(exc)}
+                self._gemini_consecutive_failures += 1
+                backoff_steps = (900, 3600, 21600)  # 15m -> 60m -> 6h 熔断防堆积未关闭标签页
+                cooldown_sec = backoff_steps[min(self._gemini_consecutive_failures - 1, len(backoff_steps) - 1)]
+                self._gemini_backoff_until = time.time() + cooldown_sec
+                logger.warning(
+                    f"补充 Gemini 封面 #{nxt['id']} 连续第 {self._gemini_consecutive_failures} 次未完成"
+                    f"（冷却 {cooldown_sec // 60} 分钟）: {exc}"
+                )
+                if self._gemini_consecutive_failures >= 3:
+                    await self._notify_ops(
+                        cookie_id,
+                        "gemini_cover_failed",
+                        "Gemini 自动生图连续失败，已熔断暂停 6 小时",
+                        f"连续失败 {self._gemini_consecutive_failures} 次，最近错误：{exc}\n"
+                        "请检查 Chrome「自动下载」权限、Gemini 额度或未关闭标签页。",
+                    )
+                return {
+                    "retry_later": str(exc),
+                    "consecutive_failures": self._gemini_consecutive_failures,
+                    "cooldown_minutes": cooldown_sec // 60,
+                }
 
     def find_stale_items(self, cookie_id: str, days: int) -> List[Dict[str, Any]]:
         """检测上架满 N 天、无订单记录且近期 N 天内无咨询消息活动的在售商品。"""

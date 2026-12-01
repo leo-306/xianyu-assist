@@ -202,3 +202,47 @@ class GeminiCoverAndBufferTests(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNone(rep2)
             self.assertEqual(len(gemini_calls), 3)
+
+    async def test_consecutive_gemini_failures_exponential_backoff_and_ops_alert(self):
+        from app.services.gemini_cover_client import GeminiCoverError
+
+        db = _MiniDB()
+        store = OpenApiStore(db)
+        store.ensure_tables()
+        store.add_catalog_entry("acc1", "练字字帖前端工程", 0.99, "网盘", "", "", None, "GREEN", "ready")
+        with db.lock:
+            db.conn.execute("UPDATE product_catalog SET cover_source='gemini_pending'")
+            db.conn.commit()
+
+        sched = ShelfScheduler(db, store, _FakeLifecycle())
+        alerts = []
+
+        async def _capture_alert(cookie_id, event_type, title, detail):
+            alerts.append((cookie_id, event_type, title, detail))
+
+        sched._notify_ops = _capture_alert
+        cfg = {"enabled": True, "gemini_auto_replenish": True, "gemini_cover_buffer": 3, "gemini_min_interval_minutes": 5}
+
+        async def _fail_upgrade(*_a, **_kw):
+            raise GeminiCoverError("Error: Timed out waiting for the download to start.")
+
+        with patch("app.services.shelf_scheduler.upgrade_catalog_gemini_cover", side_effect=_fail_upgrade):
+            # 第 1 次失败：冷却 15 分钟，不告警
+            r1 = await sched.replenish_gemini_buffer("acc1", cfg)
+            self.assertEqual(r1["cooldown_minutes"], 15)
+            self.assertEqual(len(alerts), 0)
+
+            # 模拟冷却到期后第 2 次失败：冷却 60 分钟，不告警
+            sched._gemini_backoff_until = 0.0
+            sched._last_gemini_call_at = 0.0
+            r2 = await sched.replenish_gemini_buffer("acc1", cfg)
+            self.assertEqual(r2["cooldown_minutes"], 60)
+            self.assertEqual(len(alerts), 0)
+
+            # 模拟冷却到期后第 3 次连续失败：冷却 360 分钟（6 小时）并触发飞书/运维告警
+            sched._gemini_backoff_until = 0.0
+            sched._last_gemini_call_at = 0.0
+            r3 = await sched.replenish_gemini_buffer("acc1", cfg)
+            self.assertEqual(r3["cooldown_minutes"], 360)
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts[0][1], "gemini_cover_failed")
