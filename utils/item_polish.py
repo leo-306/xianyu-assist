@@ -284,6 +284,7 @@ async def polish_account_items(
                 logger.info(f"【{cookie_id}】商品 {item_id} 新发免擦亮: {msg}")
             else:
                 failed += 1
+                logger.warning(f"【{cookie_id}】商品 {item_id} 擦亮失败: {msg}")
             details.append({
                 "item_id": item_id,
                 "success": result["success"],
