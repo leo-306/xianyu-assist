@@ -17,12 +17,26 @@ from app.services.compliance_checker import ComplianceChecker
 from app.services.item_lifecycle import XianyuItemLifecycleService
 
 RADAR_CATEGORIES: List[Dict[str, str]] = [
-    {"id": "all", "name": "全部类目", "default_keyword": "", "keyword_suffix": ""},
+    {"id": "all", "name": "全部类目（自由搜任意词）", "default_keyword": "", "keyword_suffix": ""},
     {"id": "digital_docs", "name": "电子资料 / 学习笔记", "default_keyword": "电子资料 学习笔记", "keyword_suffix": "电子资料"},
-    {"id": "source_code", "name": "源码 / 小程序 / 毕设", "default_keyword": "微信小程序源码", "keyword_suffix": "源码"},
-    {"id": "ai_office", "name": "AI 效率 / 办公模板", "default_keyword": "PPT模板 办公资料", "keyword_suffix": "模板"},
-    {"id": "courses", "name": "剪辑 / 运营 / 技能教程", "default_keyword": "剪辑教程 运营资料", "keyword_suffix": "教程"},
-    {"id": "exam_study", "name": "考公 / 考研 / 英语资料", "default_keyword": "英语学习资料 电子版", "keyword_suffix": "电子版"},
+    {"id": "k12_study", "name": "中小学 / 练字字帖 / 幼小衔接", "default_keyword": "小学 练字字帖 电子版", "keyword_suffix": "电子版"},
+    {"id": "exam_kaogong", "name": "考公 / 事业编 / 教资资料", "default_keyword": "考公 资料 电子版", "keyword_suffix": "电子版"},
+    {"id": "exam_kaoyan", "name": "考研 / 专升本 / 专业课笔记", "default_keyword": "考研 笔记 电子版", "keyword_suffix": "电子版"},
+    {"id": "english_ielts", "name": "英语 / 四六级 / 雅思托福", "default_keyword": "英语 雅思 资料 电子版", "keyword_suffix": "电子版"},
+    {"id": "cert_finance", "name": "财会 / CPA / 法考 / 建工考证", "default_keyword": "考证 笔记 题库 电子版", "keyword_suffix": "电子版"},
+    {"id": "source_code", "name": "源码 / 小程序 / 计算机毕设", "default_keyword": "微信小程序源码", "keyword_suffix": "源码"},
+    {"id": "ai_prompts", "name": "AI 提示词 / 智能体 / 效率工具", "default_keyword": "AI 提示词 教程 资料", "keyword_suffix": "资料"},
+    {"id": "ppt_office", "name": "PPT / Excel / Word 办公模板", "default_keyword": "PPT模板 表格模板", "keyword_suffix": "模板"},
+    {"id": "resume_job", "name": "简历模板 / 求职面试 / 笔试题库", "default_keyword": "简历模板 面试资料", "keyword_suffix": "模板"},
+    {"id": "doc_contract", "name": "合同范本 / 公文写作 / 制度手册", "default_keyword": "合同模板 公文写作 资料", "keyword_suffix": "模板"},
+    {"id": "notion_notes", "name": "Notion / Obsidian / 电子手账模板", "default_keyword": "Notion 模板 手账 电子版", "keyword_suffix": "模板"},
+    {"id": "video_edit", "name": "剪辑 / 达芬奇 / PR / AE 教程素材", "default_keyword": "剪辑教程 达芬奇 素材", "keyword_suffix": "教程"},
+    {"id": "design_ps", "name": "平面设计 / PS / 海报 / 字体素材", "default_keyword": "PS素材 海报模板 字体", "keyword_suffix": "素材"},
+    {"id": "cad_3d", "name": "CAD / 室内建筑 / 3D 模型图纸", "default_keyword": "CAD图纸 3D模型 素材", "keyword_suffix": "图纸"},
+    {"id": "audio_bgm", "name": "音效 / BGM / 播客 / 有声素材", "default_keyword": "剪辑 音效 BGM 素材包", "keyword_suffix": "素材"},
+    {"id": "ecom_ops", "name": "电商 / 自媒体 / 短视频运营教程", "default_keyword": "电商 运营 实操 教程", "keyword_suffix": "教程"},
+    {"id": "ebook_pack", "name": "电子书 / 书单合集 / Kindle 资料", "default_keyword": "电子书 合集 pdf epub", "keyword_suffix": "电子版"},
+    {"id": "life_guides", "name": "食谱 / 健身 / 育儿 / 旅游攻略", "default_keyword": "电子食谱 健身计划 电子版", "keyword_suffix": "电子版"},
 ]
 
 _CATEGORY_MAP = {c["id"]: c for c in RADAR_CATEGORIES}
