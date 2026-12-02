@@ -1199,6 +1199,29 @@ def create_open_api_admin_router(
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
         )
 
+    @router.post("/accounts/{cookie_id}/send-login-qr")
+    async def send_account_login_qr(cookie_id: str, reason: str = "手动触发重新扫码登录", _: Dict = Depends(admin)):
+        import json as _json
+        from app.services.feishu_qr_alert import trigger_token_expired_qr_login
+
+        feishu_configs: List[Dict[str, Any]] = []
+        for ch in db.get_notification_channels():
+            if not ch.get("enabled"):
+                continue
+            if str(ch.get("type") or "").lower() not in ("feishu", "lark"):
+                continue
+            cfg = ch.get("config") or {}
+            if isinstance(cfg, str):
+                try:
+                    cfg = _json.loads(cfg)
+                except Exception:
+                    cfg = {}
+            if isinstance(cfg, dict) and cfg.get("webhook_url"):
+                feishu_configs.append(cfg)
+        if not feishu_configs:
+            raise HTTPException(status_code=400, detail="未找到已启用的飞书通知渠道")
+        return await trigger_token_expired_qr_login(cookie_id, reason, feishu_configs)
+
     @router.get("/gemini-bridge/status")
     async def gemini_bridge_status(_: Dict = Depends(admin)):
         try:

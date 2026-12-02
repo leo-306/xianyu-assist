@@ -2899,6 +2899,17 @@ async def delete_account_face_verification_screenshot(
 
 # ========================= 扫码登录相关接口 =========================
 
+@app.get("/qr-login-alerts/{session_id}.png")
+async def get_qr_login_alert_image(session_id: str):
+    """返回 Token 失效告警生成的临时登录二维码卡片截图（30分钟自动过期）。"""
+    from app.services.feishu_qr_alert import get_qr_alert_image_path
+
+    img_path = get_qr_alert_image_path(session_id)
+    if not img_path:
+        raise HTTPException(status_code=404, detail="登录二维码截图不存在或已过期")
+    return FileResponse(str(img_path), media_type="image/png")
+
+
 @app.post("/qr-login/generate")
 async def generate_qr_code(current_user: Dict[str, Any] = Depends(get_current_user)):
     """生成扫码登录二维码"""

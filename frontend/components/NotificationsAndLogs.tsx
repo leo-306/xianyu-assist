@@ -82,6 +82,8 @@ const CHANNEL_DEFINITIONS: Record<NotificationChannelType, ChannelDefinition> = 
     fields: [
       { key: 'webhook_url', label: 'Webhook 地址', placeholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' },
       { key: 'secret', label: '签名密钥', type: 'password', optional: true },
+      { key: 'app_id', label: '飞书应用 App ID（发二维码截图用）', placeholder: 'cli_xxxxxxxxxx', optional: true },
+      { key: 'app_secret', label: '飞书应用 App Secret（发二维码截图用）', type: 'password', optional: true },
     ],
     defaults: {},
   },

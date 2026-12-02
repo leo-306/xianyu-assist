@@ -5599,6 +5599,17 @@ class XianyuLive:
 
             # 发送通知到各个渠道
             notification_sent = False
+            feishu_qr_configs = []
+            try:
+                from app.notification_events import resolve_event_type
+                should_send_feishu_qr = (
+                    resolve_event_type(notification_type) == "cookie_invalid"
+                    and "滑块验证成功" not in (error_message or "")
+                    and not verification_url
+                )
+            except Exception:
+                should_send_feishu_qr = False
+
             for notification in notifications:
                 if not notification.get('enabled', True):
                     continue
@@ -5615,8 +5626,11 @@ class XianyuLive:
                             await self._send_dingtalk_notification(config_data, notification_msg)
                             notification_sent = True
                         case 'feishu' | 'lark':
-                            await self._send_feishu_notification(config_data, notification_msg)
-                            notification_sent = True
+                            if should_send_feishu_qr:
+                                feishu_qr_configs.append(config_data)
+                            else:
+                                await self._send_feishu_notification(config_data, notification_msg)
+                                notification_sent = True
                         case 'bark':
                             await self._send_bark_notification(config_data, notification_msg)
                             notification_sent = True
@@ -5638,6 +5652,35 @@ class XianyuLive:
 
                 except Exception as notify_error:
                     logger.error(f"发送Token刷新通知失败 ({notification.get('channel_name', 'Unknown')}): {self._safe_str(notify_error)}")
+
+            if feishu_qr_configs:
+                qr_sent = False
+                try:
+                    from app.services.feishu_qr_alert import trigger_token_expired_qr_login
+
+                    qr_res = await trigger_token_expired_qr_login(
+                        self.cookie_id,
+                        error_message,
+                        feishu_qr_configs,
+                    )
+                    qr_sent = bool(qr_res.get("success"))
+                    if qr_sent:
+                        notification_sent = True
+                        logger.info(
+                            f"【{self.cookie_id}】Token 失效登录二维码截图已推送飞书: session={qr_res.get('session_id')}"
+                        )
+                    else:
+                        logger.warning(f"【{self.cookie_id}】飞书登录二维码推送未成功，降级发送文本告警: {qr_res}")
+                except Exception as qr_exc:
+                    logger.error(f"【{self.cookie_id}】生成/推送飞书登录二维码异常，降级发送文本告警: {qr_exc}")
+
+                if not qr_sent:
+                    for cfg in feishu_qr_configs:
+                        try:
+                            await self._send_feishu_notification(cfg, notification_msg)
+                            notification_sent = True
+                        except Exception as fallback_exc:
+                            logger.error(f"降级发送飞书文本通知失败: {self._safe_str(fallback_exc)}")
 
             # 如果成功发送了通知，更新最后发送时间
             if notification_sent:
