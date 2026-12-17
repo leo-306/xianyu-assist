@@ -174,6 +174,58 @@ class OrderEventSnapshotTests(unittest.TestCase):
             )
         )
 
+    def test_content_update_is_normalized_into_paid_order_event(self):
+        """付款完成的增量更新必须进入自动发货链路，不能被当成非聊天消息。"""
+        live = self._make_live("seller")
+        message = {
+            "1": "4450698978113.PNM",
+            "2": "70361591377@goofish",
+            "3": 1,
+            "4": {
+                "_CONTENT_MAP_UPDATE_PRE_dxCard.item.main.exContent.button": "{}",
+                "detailNotice": "[我已付款，等待你发货]",
+                # 实际推送里这个字段可能仍是旧状态，不能优先于 detailNotice。
+                "reminderContent": "[你已发货]",
+                "reminderTitle": "交易消息",
+                "reminderUrl": (
+                    "fleamarket://message_chat?itemId=1108983360713"
+                    "&peerUserId=78092340&sid=70361591377"
+                ),
+                "updateKey": "70361591377:5127975649137002822:63:TRADE_PAID_DONE_SELLER:26",
+            },
+            "5": 1797499412290,
+        }
+
+        normalized = live._normalize_order_content_update(message)
+
+        self.assertTrue(live.is_chat_message(normalized))
+        self.assertTrue(live._is_auto_delivery_trigger(normalized["1"]["10"]["reminderContent"]))
+        self.assertEqual(live._extract_order_id(normalized), "5127975649137002822")
+        self.assertEqual(live._extract_order_event_status(normalized), "pending_ship")
+        self.assertEqual(normalized["1"]["10"]["senderUserId"], "78092340")
+        self.assertEqual(normalized["1"]["2"], "70361591377@goofish")
+
+    def test_normal_content_update_does_not_change_regular_messages(self):
+        message = {"1": {"10": {"reminderContent": "你好"}}}
+        self.assertIs(
+            XianyuLive._normalize_order_content_update(message),
+            message,
+        )
+
+    def test_unrelated_content_update_keeps_original_path(self):
+        message = {
+            "1": "message-id",
+            "4": {
+                "_CONTENT_MAP_UPDATE_PRE_other": "value",
+                "detailNotice": "普通内容更新",
+                "updateKey": "chat:5127975649137002822:other",
+            },
+        }
+        self.assertIs(
+            XianyuLive._normalize_order_content_update(message),
+            message,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

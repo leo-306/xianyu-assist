@@ -1511,6 +1511,100 @@ class XianyuLive:
             logger.warning(f"【{self.cookie_id}】系统事件识别失败: {self._safe_str(e)}")
             return False
 
+    @staticmethod
+    def _normalize_order_content_update(message: dict) -> dict:
+        """把闲鱼交易卡片的增量更新还原成完整订单事件。
+
+        付款完成等状态有时只推送 ``_CONTENT_MAP_UPDATE_PRE_*``：message['1']
+        是消息 ID 字符串，订单号、商品、买家和状态都在 message['4'] 的元数据里。
+        原样交给后续链路会被 ``is_chat_message`` 当成非聊天消息跳过，从而漏发货。
+        """
+        if not isinstance(message, dict):
+            return message
+        message_1 = message.get("1")
+        if not isinstance(message_1, str):
+            return message
+        metadata = message.get("4")
+        if not isinstance(metadata, dict):
+            return message
+        if not any(str(key).startswith("_CONTENT_MAP_UPDATE_") for key in metadata):
+            return message
+
+        update_key = str(metadata.get("updateKey") or "")
+        order_candidates = re.findall(r"(?:^|:)(\d{10,})(?=:|$)", update_key)
+        reminder_url = str(metadata.get("reminderUrl") or "")
+        if order_candidates:
+            order_id = max(order_candidates, key=len)
+        else:
+            order_match = re.search(r"orderId[=:](\d{10,})", reminder_url)
+            if not order_match:
+                return message
+            order_id = order_match.group(1)
+
+        item_match = re.search(r"itemId=(\d+)", reminder_url)
+        buyer_match = re.search(r"peerUserId=(\d+)", reminder_url)
+        chat_match = re.search(r"sid=(\d+)", reminder_url)
+        item_id = item_match.group(1) if item_match else None
+        buyer_id = buyer_match.group(1) if buyer_match else None
+        chat_id = chat_match.group(1) if chat_match else update_key.split(":", 1)[0]
+
+        # 极少数更新包没有 peerUserId，用已落库订单补齐，避免付款校验因买家未知拒绝发货。
+        if not buyer_id:
+            try:
+                from app.db_manager import db_manager
+                current_order = db_manager.get_order_by_id(order_id)
+                buyer_id = str((current_order or {}).get("buyer_id") or "") or None
+                item_id = item_id or str((current_order or {}).get("item_id") or "") or None
+            except Exception:
+                pass
+
+        # detailNotice 是这次状态更新的正文；reminderContent 可能仍是更新前的旧状态。
+        event_text = str(
+            metadata.get("detailNotice")
+            or metadata.get("reminderContent")
+            or metadata.get("reminderNotice")
+            or ""
+        ).strip()
+        # 只修复付款/待发货事件；其他内容更新仍保持原有处理路径。
+        if event_text not in {
+            "[我已付款，等待你发货]",
+            "[已付款，待发货]",
+            "[记得及时发货]",
+        }:
+            return message
+
+        card_content = json.dumps({
+            "dxCard": {
+                "item": {
+                    "main": {
+                        "targetUrl": f"fleamarket://order_detail?id={order_id}&role=seller"
+                    }
+                }
+            }
+        }, ensure_ascii=False)
+        message_detail = {
+            "senderUserId": buyer_id or "unknown_user",
+            "senderNick": metadata.get("reminderTitle") or "交易消息",
+            "reminderContent": event_text,
+            "reminderTitle": metadata.get("reminderTitle") or "交易消息",
+            "reminderUrl": reminder_url,
+            "sessionType": "1",
+        }
+        normalized = {
+            "1": {
+                "2": f"{chat_id}@goofish" if chat_id else "",
+                "5": message.get("5") or int(time.time() * 1000),
+                "6": {"1": 101, "3": {"2": event_text, "5": card_content}},
+                "10": message_detail,
+            },
+            "3": {"needPush": metadata.get("needPush", "false")},
+        }
+        logger.info(
+            f"【交易卡片内容更新】已还原订单事件: order_id={order_id}, "
+            f"item_id={item_id or '未知'}, event={event_text}"
+        )
+        return normalized
+
     def _extract_order_id(self, message: dict) -> str:
         """从消息中提取订单ID"""
         try:
@@ -10257,6 +10351,9 @@ class XianyuLive:
                 logger.error(f"消息格式错误，期望字典但得到: {type(message)}")
                 logger.warning(f"消息内容: {message}")
                 return
+
+            # 付款/发货等交易卡片可能只推增量更新，先还原再进入统一订单链路。
+            message = self._normalize_order_content_update(message)
 
             # 【消息接收标识】记录收到消息的时间，用于控制Cookie刷新
             self.last_message_received_time = time.time()
