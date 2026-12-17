@@ -21,6 +21,7 @@ import {
   previewCatalogEntry,
   publishCatalogEntry,
   runFollowupCheck,
+  runRepublishCheck,
   runSchedulerPolish,
   runShelfSchedulerTick,
   saveComplianceWordlist,
@@ -741,11 +742,17 @@ const PublishCenter: React.FC = () => {
               <label className="block"><span className="field-label">免打扰结束</span><input type="time" className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.followup_window_end ?? '22:30'} onChange={e => patchSched({ followup_window_end: e.target.value })} /></label>
               <label className="block md:col-span-2"><span className="field-label">自定义温和跟进话术（留空用默认，支持 {'{item_title}'}）</span><input type="text" className="ios-input w-full rounded-md px-3 py-2 text-sm" placeholder="亲，您刚咨询的资料附完整说明，拍下24h秒发网盘~" value={s.followup_template ?? ''} onChange={e => patchSched({ followup_template: e.target.value })} /></label>
             </div>
+            <div className="grid gap-3 rounded-lg border border-emerald-100 bg-emerald-50/40 p-3 md:grid-cols-3">
+              <SelectField label="售出后自动补发同款" value={s.auto_republish_enabled ? '1' : '0'} onChange={v => patchSched({ auto_republish_enabled: v === '1' })} options={[["0", "关闭"], ["1", "开启（自动续绑发货规则）"]]} />
+              <label className="block"><span className="field-label">成交满(分钟)后补发</span><input type="number" min={0} max={1440} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.auto_republish_delay_minutes ?? 5} onChange={e => patchSched({ auto_republish_delay_minutes: Number(e.target.value) })} /></label>
+              <label className="block"><span className="field-label">每日最多补发(件)</span><input type="number" min={1} max={50} className="ios-input w-full rounded-md px-3 py-2 text-sm" value={s.auto_republish_daily_limit ?? 10} onChange={e => patchSched({ auto_republish_daily_limit: Number(e.target.value) })} /></label>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
               <button type="button" className="ios-btn-primary rounded-md px-4 py-2 text-sm" onClick={async () => { await saveShelfScheduler(cookieId, s); notify('调度配置已保存生效', 'success'); await loadSched(); }}>保存调度配置</button>
               <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runShelfSchedulerTick(); notify(`已触发一次调度巡检：${JSON.stringify(r.report).slice(0, 120)}`, 'info'); await Promise.all([loadCatalog(), loadSched()]); }}>立即触发一次巡检</button>
               <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const { refreshItemMetrics } = await import('../services/api'); const result = await refreshItemMetrics(cookieId); notify(`指标更新完成：${result.report.checked} 件商品`, 'success'); }}>立即采集商品指标</button>
               <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runFollowupCheck(cookieId, true); notify(`跟进试跑预览：当前符合条件的未拍询单会话 ${r.candidates} 个`, 'info'); }}>试跑跟进预览</button>
+              <button type="button" className="ios-btn-secondary rounded-md px-4 py-2 text-sm" onClick={async () => { const r = await runRepublishCheck(cookieId, true); notify(`售出补发预览：待补发订单 ${r.candidates} 笔（今日已补发 ${r.done_today ?? 0}/${r.daily_limit ?? 10}）`, 'info'); }}>试跑补发预览</button>
               <button
                 type="button"
                 disabled={polishingNow}

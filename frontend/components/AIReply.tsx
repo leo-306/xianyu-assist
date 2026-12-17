@@ -37,7 +37,7 @@ const defaultSettings: AIReplySettings = {
   max_bargain_rounds: 3,
   context_enabled: true,
   context_message_limit: 12,
-  context_expire_minutes: 120,
+  context_expire_minutes: 1440,
   custom_prompts: '',
 };
 
@@ -377,7 +377,7 @@ const AIReply: React.FC = () => {
                     <input
                       type="number"
                       min={5}
-                      max={1440}
+                      max={10080}
                       disabled={!settings.context_enabled}
                       value={settings.context_expire_minutes}
                       onChange={event => updateSetting('context_expire_minutes', Number(event.target.value))}

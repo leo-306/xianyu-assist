@@ -133,7 +133,11 @@ async def polish_item(
             continue
 
         newly_polished = any("SUCCESS" in str(v) for v in ret_list)
-        already_polished = "IDLEITEM_POLISH_AGAIN" in message
+        already_polished = (
+            "IDLEITEM_POLISH_AGAIN" in message
+            or "POLISH_DUPLICATE" in message
+            or "一天只能擦亮一次" in message
+        )
         return {
             "success": newly_polished or already_polished,
             "already_polished": already_polished,

@@ -394,6 +394,19 @@ class OpenApiStore:
             r = c.fetchone()
             return self._cat_row(r) if r else None
 
+    def find_catalog_by_item_id(self, cookie_id: str, item_id: str) -> Optional[Dict[str, Any]]:
+        """按账号与线上 item_id 反查货盘条目（用于售出后自动补发同款）。"""
+        self.ensure_tables()
+        with self.db.lock:
+            c = self.db.conn.cursor()
+            c.execute(
+                f"SELECT {', '.join(self._CAT_COLS)} FROM product_catalog "
+                "WHERE cookie_id = ? AND item_id = ? ORDER BY id DESC LIMIT 1",
+                (str(cookie_id), str(item_id)),
+            )
+            r = c.fetchone()
+            return self._cat_row(r) if r else None
+
     def update_catalog_status(self, entry_id: int, status: str, item_id: Optional[str] = None,
                               error: str = "") -> None:
         with self.db.lock:

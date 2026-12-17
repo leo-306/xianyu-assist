@@ -11,6 +11,7 @@
 2. **[docs/PHASE2_ROADMAP_SPEC.md](./docs/PHASE2_ROADMAP_SPEC.md)**：二期 8 项增量能力（浏览/想要监控看板、`-9` 限流自动止损、网盘死链巡检、新发免擦亮识别、未拍温和跟进、云端生图 API、多规格 SKU、滞销换 ID 重发、主动告警）详细技术设计规范。
 3. **[docs/OPENAPI_AND_PIPELINE_SPEC.md](./docs/OPENAPI_AND_PIPELINE_SPEC.md)**：对外 OpenAPI（创建商品、上下架、擦亮、发货绑定）接口契约，以及「配置化上架前 AI 标题/内容/封面图流水线」详细 Schema 规范。
 4. **[docs/XIANYU_GROWTH_AND_OPERATIONS_GUIDE.md](./docs/XIANYU_GROWTH_AND_OPERATIONS_GUIDE.md)**：闲鱼虚拟资料新号冷启动算法逻辑、“零点击”病因诊断、SEO 标题公式、封面视觉规律与人机协同破零 SOP。
+5. **[docs/XIANYU_COMPLIANCE_RULES.md](./docs/XIANYU_COMPLIANCE_RULES.md)**：由手机端录屏完整提取的 **《闲鱼社区信息发布规范》（2026年9月7日最新修订版）全文**、真实 7 天封号复盘档案、虚拟资料高频红线清单与“对标模仿法”安全发布 SOP（**所有标题/描述/封面生成逻辑必须严格遵守**）。
 
 ---
 
@@ -70,9 +71,10 @@
 4. **商品重新上架（`editDetail` + `edit` 组合，修复开源社区通病）**：
    * 闲鱼**不存在** `mtop.taobao.idle.item.reshelf` 或 `upshelf` 接口（实测返回 `FAIL_SYS_API_NOT_FOUNDED`）。
    * 正确的重上架流程：先调 `mtop.idle.pc.idleitem.editDetail` (v1.0) 读取完整商品 DTO $\rightarrow$ 构造提交载荷时**必须显式将 `itemStatus` 覆盖为 `"0"`**（下架态读出来是 `-2`，若原样传 `-2` 给 `mtop.idle.pc.idleitem.edit`，接口虽返回 `SUCCESS` 但商品依然停留在已下架状态！）$\rightarrow$ 调用 `mtop.idle.pc.idleitem.edit` (v1.0) 提交。
-5. **商品擦亮（`mtop.taobao.idle.item.polish` v1.0）与敏感词静默屏蔽（`itemStatus = -9`）**：
+5. **商品擦亮（`mtop.taobao.idle.item.polish` v1.0）与敏感词静默屏蔽（`itemStatus = -9`） / 图片 OCR 违规**：
    * 实测 `mtop.taobao.idle.item.polish` 的 `v=2.0` 会无脑返回 `SUCCESS`（`{"exposure": true}`），不校验当日擦亮额度；**必须使用 `v=1.0`**，当日已擦亮过的商品会返回 `FAIL_BIZ_IDLEITEM_POLISH_AGAIN::宝贝已经擦亮过了，请刷新一下~`（视为幂等成功 `already_polished=True`）。闲鱼每日 `09:00` 重置擦亮资格，严禁在 `00:00~09:05` 消耗擦亮次数。
-   * 含海外敏感大模型品牌词（如 `OpenAI`、`ChatGPT`、`Claude`）的商品在闲鱼虚拟类目会被静默置为 `itemStatus = -9`（无公开曝光），`ComplianceChecker` 已将其纳入黄线词自动脱敏替换。
+   * 闲鱼不仅审标题与正文，**还会对商品图片/封面做全量 OCR 审核**！实测封面图残留 `OpenAI` 字样即使标题已脱敏，仍会被判“涉及 chatgpt 服务违禁风险”并删商品；因此所有封面文字与生图 Prompt 必须强制过 `ComplianceChecker` 脱敏/拦截。
+   * 闲气值初始 100 分，**扣至 80 分（含）以下直接触发全店下架 + 7 天封禁限权**（实测“自动签到/每日积分助手”类描述一次性扣 **-20 分**直接封号 7 天）。详情见 [docs/XIANYU_COMPLIANCE_RULES.md](./docs/XIANYU_COMPLIANCE_RULES.md)。
 6. **推理模型 `max_tokens` 预算陷阱**：
    * `deepseek-v4.1-flash` 等带思维链（Reasoning）的模型在 `max_tokens=200` 时会将额度耗尽在思维链上，触发 `ReasoningBudgetExhausted` 导致无谓的二次重试（额外增加 8~10 秒延迟）。所有调用此类模型的默认 `max_tokens` 应设为 `>= 800`。
 
@@ -82,6 +84,7 @@
 
 1. **严禁使用高危违禁商品测试线上接口**：
    * 任何自动化联调、冒烟测试、上下架测试，**只允许使用纯技术学习工具类绿线白名单内容**（如“练字字帖前端排版学习工程”、“垃圾分类识别小程序练习参考”）。
-   * **绝对禁止**向闲鱼上传任何涉及虚拟货币/区块链/ICO/矿机、游戏外挂/修改器/私服/GM后台、代挂/爬虫黑产、盗版影视及含有“网赚/日入过千/暴利/揭秘/加微”字样的测试数据。
+   * **绝对禁止**向闲鱼上传任何涉及虚拟货币/区块链/ICO/矿机、游戏外挂/修改器/私服/GM后台、**自动签到/刷积分/打卡脚本/第三方 AI 积分额度服务**、代挂/爬虫/群发/接码/VPN 黑产、**盗版网课/考研考公教培机构资料（如王道、肖秀荣、粉笔等）/电子书合集**、盗版影视及含有“网赚/日入过千/暴利/揭秘/加微/二维码/网址”字样的商品或测试数据。
+   * **文案与封面最佳实践（对标模仿法）**：生成标题、描述与封面时，优先参考闲鱼上已有且长期正常在售的同品类合规商品的朴实个人卖家表达，切勿凭空堆砌敏感技术品牌词或营销黑话。
 2. **写操作限流与风控熔断**：
    * 批量创建、上架、下架、擦亮严禁并发瞬时请求，必须经过串行随机抖动队列（写操作建议间隔 `8~20 秒`），并接入 `utils.risk_control` 熔断器；一旦命中 `RGV587_ERROR` / 滑块验证立即暂停队列，绝不死循环重试。

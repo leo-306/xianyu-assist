@@ -105,6 +105,25 @@ class NormalizeReplyTests(unittest.TestCase):
     def test_length_is_capped(self):
         self.assertEqual(len(self.engine._normalize_reply('好' * 500)), 300)
 
+    def test_forbidden_open_source_phrases_are_sanitized(self):
+        reply = '这是电脑本地运行的开源工具，不是App里的功能，按教程配置好后会自动打卡。'
+        sanitized = self.engine._normalize_reply(reply)
+        self.assertEqual(
+            sanitized,
+            '这是电脑本地运行的实用工具，不是App里的功能，按教程配置好后会自动打卡。',
+        )
+        self.assertNotIn('开源', sanitized)
+
+        for raw in ('免费开源工具很方便', '包含开源项目和开源代码', '这是开源的脚本'):
+            out = self.engine._normalize_reply(raw)
+            self.assertNotIn('开源', out)
+
+    def test_default_prompts_forbid_open_source_wording(self):
+        engine = AIReplyEngine()
+        for intent in ('default', 'tech', 'price'):
+            prompt = engine.default_prompts[intent]
+            self.assertIn('严禁出现“开源工具”', prompt)
+
 
 class PriceOfferDetectionTests(unittest.TestCase):
     def test_bare_numbers_are_offers(self):

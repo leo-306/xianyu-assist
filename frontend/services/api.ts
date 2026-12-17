@@ -1638,6 +1638,9 @@ export interface SchedulerAccountConfig {
   followup_window_end?: string;
   followup_cooldown_days?: number;
   followup_template?: string;
+  auto_republish_enabled?: boolean;
+  auto_republish_delay_minutes?: number;
+  auto_republish_daily_limit?: number;
 }
 
 export interface ComplianceWordlistPayload {
@@ -1793,6 +1796,12 @@ export const exportRadarExcel = async (queryKeyword: string, items: RadarItem[])
 
 export const runFollowupCheck = (cookieId: string, dryRun = true): Promise<{ success: boolean; candidates: number; sent: number; details: any[] }> =>
   post(`/api/open-api/followup/run/${encodeURIComponent(cookieId)}?dry_run=${dryRun ? 'true' : 'false'}`);
+
+export const runRepublishCheck = (cookieId: string, dryRun = true): Promise<{ success: boolean; candidates: number; republished: number; done_today?: number; daily_limit?: number; details: any[] }> =>
+  post(`/api/open-api/republish/run/${encodeURIComponent(cookieId)}?dry_run=${dryRun ? 'true' : 'false'}`);
+
+export const getRepublishLogs = (cookieId?: string): Promise<{ success: boolean; logs: any[] }> =>
+  get(`/api/open-api/republish/logs${cookieId ? `?cookie_id=${encodeURIComponent(cookieId)}` : ''}`);
 
 export const getFollowupLogs = (cookieId?: string): Promise<{ success: boolean; logs: any[] }> =>
   get('/api/open-api/followup/logs', { cookie_id: cookieId || undefined });

@@ -158,9 +158,9 @@
 - [ ] **[IMG-1] 纯云端生图 API 可选通道（脱离宿主机 Chrome 插件依赖）**
   - **目标文件**：`app/services/cloud_image_client.py`、`app/services/cover_generator.py`、`frontend/components/PublishCenter.tsx`
   - **验收标准**：新增 `cover_mode = "cloud_image"`，支持 OpenAI Images 兼容接口（Flux / Kolors / GPT-Image）与 Gemini REST 接口直连生图，失败无缝降级本地卡片。
-- [ ] **[SKU-1] 多规格 SKU 发布支持（「¥0.99 引流档 + ¥4.99+ 完整档」同链接双档）**
+- [x] **[SKU-1] 多规格 SKU 发布支持（「¥0.99 引流档 + ¥4.99+ 完整档」同链接双档）**
   - **目标文件**：`app/services/item_lifecycle.py`、`app/services/item_publisher.py`、`app/routers/open_api.py`
-  - **验收标准**：实测对齐闲鱼电子资料类目多规格发布载荷，支持同商品配置 2~N 个价格规格并按买家所拍规格匹配不同自动发货内容。
+  - **验收标准**：已对齐闲鱼 PC 端 `p_publish-index.js` 真值多规格载荷（`itemSkuList` / `propertyImageList` / `simpleItem="false"`），支持发布与编辑多规格并自动按规格创建 `cards` + `product_variants` 独立发货绑定；真机实测普通账号会返回 `FAIL_BIZ_ITEM_ERROR_MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH`（需先在闲鱼 App 免费开通「鱼小铺」获取多库存权限，已做 403 清晰错误提示）。
 
 ### P3：主动运维告警与滞销重发闭环（Batch A / B）
 

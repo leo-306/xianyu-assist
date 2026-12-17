@@ -110,7 +110,7 @@ WEBSOCKET_HEADERS = config.get('WEBSOCKET_HEADERS', {})
 APP_CONFIG = config.get('APP_CONFIG', {})
 AUTO_REPLY = config.get('AUTO_REPLY', {
     'enabled': True,
-    'default_message': '老板你好！在售学习参考资料均可直接拍下，付款后自动秒发网盘链接~虚拟电子资料一经发出不支持无理由退换，拍前有疑问可留言咨询哈~',
+    'default_message': '您好，在售学习参考资料可直接拍下，付款后自动发送网盘链接；想了解具体内容也欢迎直接问我～',
     'api': {
         'enabled': False,
         'url': 'http://localhost:8080/xianyu/reply',

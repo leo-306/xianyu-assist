@@ -39,6 +39,7 @@ EDIT_ALLOWED_KEYS = {
     "itemId", "itemStatus", "freebies", "itemTypeStr", "quantity", "simpleItem", "imageInfoDOList",
     "itemTextDTO", "itemLabelExtList", "itemPriceDTO", "userRightsProtocols", "itemPostFeeDTO",
     "itemAddrDTO", "defaultPrice", "itemCatDTO", "uniqueCode", "sourceId", "bizcode", "publishScene",
+    "itemSkuList", "propertyImageList",
 }
 
 
@@ -90,6 +91,46 @@ def _merge_token_cookies(cookies_str: str, set_cookie_headers: List[str]) -> str
     return "; ".join(f"{k}={v}" for k, v in cur.items())
 
 
+def _build_sku_fields(skus: Optional[List[Dict[str, Any]]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Optional[float], Optional[int]]:
+    """按闲鱼 PC 端 p_publish-index.js 真值结构构造 itemSkuList 与 propertyImageList。"""
+    if not skus:
+        return [], [], None, None
+    sku_list: List[Dict[str, Any]] = []
+    prop_images: List[Dict[str, Any]] = []
+    seen_prop_img: set = set()
+    min_price: Optional[float] = None
+    total_qty = 0
+    for s in skus:
+        spec_name = str(s.get("spec_name") or s.get("propertyKey") or "版本").strip() or "版本"
+        spec_val = str(s.get("spec_value") or s.get("propertyValue") or "").strip()
+        if not spec_val:
+            raise ValidationFailure("多规格 SKU 缺少 spec_value")
+        price_f = float(s["price"])
+        if price_f <= 0:
+            raise ValidationFailure(f"规格 {spec_val} 价格必须大于 0")
+        qty = max(1, min(9999, int(s.get("quantity") or 99)))
+        prop_list = [{"propertyText": spec_name, "valueText": spec_val}]
+        sec_name = str(s.get("second_spec_name") or s.get("secondPropertyKey") or "").strip()
+        sec_val = str(s.get("second_spec_value") or s.get("secondPropertyValue") or "").strip()
+        if sec_name and sec_val:
+            prop_list.append({"propertyText": sec_name, "valueText": sec_val})
+        sku_list.append({
+            "priceInCent": str(int(round(price_f * 100))),
+            "quantity": qty,
+            "propertyList": prop_list,
+        })
+        img_url = str(s.get("image_url") or "").strip()
+        if img_url and (spec_name, spec_val) not in seen_prop_img:
+            seen_prop_img.add((spec_name, spec_val))
+            prop_images.append({
+                "property": {"propertyText": spec_name, "valueText": spec_val},
+                "url": img_url,
+            })
+        min_price = price_f if min_price is None else min(min_price, price_f)
+        total_qty += qty
+    return sku_list, prop_images, min_price, total_qty
+
+
 def build_publish_payload(
     title: str,
     description: str,
@@ -100,15 +141,19 @@ def build_publish_payload(
     quantity: int = 1,
     free_shipping: bool = True,
     orig_price: float = 0,
+    skus: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """按 ``data/captured_publish_payload.json`` 的真值结构构造发布载荷。"""
+    """按 ``data/captured_publish_payload.json`` 与 PC 端多规格真值结构构造发布载荷。"""
     cat = {**DEFAULT_CAT, **(category or {})}
     text = f"{title}\n{description}" if description and description != title else title
+    sku_list, prop_images, min_sku_price, total_sku_qty = _build_sku_fields(skus)
+    effective_price = min_sku_price if min_sku_price is not None else float(price)
+    effective_qty = total_sku_qty if total_sku_qty is not None else max(1, int(quantity))
     payload: Dict[str, Any] = {
         "freebies": False,
         "itemTypeStr": "b",
-        "quantity": str(max(1, int(quantity))),
-        "simpleItem": "true",
+        "quantity": str(effective_qty),
+        "simpleItem": "false" if sku_list else "true",
         "imageInfoDOList": [
             {
                 "extraInfo": {"isH": "false", "isT": "false", "raw": "false"},
@@ -133,7 +178,7 @@ def build_publish_payload(
                 "properties": f"-10000##分类:{cat['channel_cat_id']}##{cat['cat_name']}",
             }
         ],
-        "itemPriceDTO": {"priceInCent": str(int(round(float(price) * 100)))},
+        "itemPriceDTO": {"priceInCent": str(int(round(effective_price * 100)))},
         "userRightsProtocols": [],
         "itemPostFeeDTO": {"canFreeShipping": bool(free_shipping), "supportFreight": bool(free_shipping),
                            "onlyTakeSelf": False},
@@ -145,6 +190,10 @@ def build_publish_payload(
         "bizcode": "pcMainPublish",
         "publishScene": "pcMainPublish",
     }
+    if sku_list:
+        payload["itemSkuList"] = sku_list
+        if prop_images:
+            payload["propertyImageList"] = prop_images
     if orig_price and float(orig_price) > 0:
         payload["itemPriceDTO"]["origPriceInCent"] = str(int(round(float(orig_price) * 100)))
     return payload
@@ -207,6 +256,17 @@ def build_edit_payload(
         text_dto.update({"title": text, "desc": text, "titleDescSeparate": False})
     if ov.get("price") is not None:
         payload.setdefault("itemPriceDTO", {})["priceInCent"] = str(int(round(float(ov["price"]) * 100)))
+    if ov.get("skus"):
+        sku_list, prop_images, min_sku_price, total_sku_qty = _build_sku_fields(ov["skus"])
+        if sku_list:
+            payload["itemSkuList"] = sku_list
+            payload["simpleItem"] = "false"
+            if min_sku_price is not None:
+                payload.setdefault("itemPriceDTO", {})["priceInCent"] = str(int(round(min_sku_price * 100)))
+            if total_sku_qty is not None:
+                payload["quantity"] = str(total_sku_qty)
+            if prop_images:
+                payload["propertyImageList"] = prop_images
     if images:
         payload["imageInfoDOList"] = [
             {"extraInfo": {"isH": "false", "isT": "false", "raw": "false"}, "isQrCode": False,
@@ -293,6 +353,10 @@ class XianyuItemLifecycleService:
                     return last.get("data") or {}
                 if "FAIL_BIZ_STRONG_VALID_VERIFY_INFO" in joined:
                     raise SellerVerifyRequiredError("卖家未完成首次实名准入认证，请人工扫码签署协议", ret)
+                if "MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH" in joined:
+                    raise SellerVerifyRequiredError(
+                        "当前账号未开通鱼小铺/多库存权限，请先在闲鱼 App 免费开通「鱼小铺」后再发布多规格商品", ret
+                    )
                 if "SESSION_EXPIRED" in joined or "LOGIN" in joined.upper() and "FAIL_SYS" in joined:
                     raise AccountOfflineError("账号 Cookie 已失效，请重新扫码登录", ret)
                 # 风控特征串经异常文本触发 guarded_call 熔断
@@ -403,23 +467,33 @@ class XianyuItemLifecycleService:
 
     # ------------------------------------------------------------------ actions
     async def publish_item(self, cookie_id: str, spec: Dict[str, Any]) -> Dict[str, Any]:
-        """spec: title, description, price, images(已上传的 dict 列表), category, location, quantity, free_shipping."""
+        """spec: title, description, price, images(已上传的 dict 列表), category, location, quantity, free_shipping, skus."""
         if not spec.get("images"):
             raise ValidationFailure("至少需要一张商品图片")
+        skus = spec.get("skus") or None
         payload = build_publish_payload(
             spec["title"], spec.get("description", ""), spec["price"], spec["images"],
             spec.get("category"), spec.get("location"), spec.get("quantity", 1),
-            spec.get("free_shipping", True), spec.get("orig_price", 0))
+            spec.get("free_shipping", True), spec.get("orig_price", 0), skus=skus)
         data = await self.mtop(cookie_id, "mtop.idle.pc.idleitem.publish", "1.0", payload)
         item_id = str(data.get("itemId") or data.get("item_id") or "")
         if not item_id:
             raise UpstreamError("发布成功但未返回 itemId", [json.dumps(data, ensure_ascii=False)[:300]])
         try:
+            disp_price = float(payload["itemPriceDTO"]["priceInCent"]) / 100.0
             self.db.save_item_info(cookie_id, item_id, {
                 "title": spec["title"], "description": spec.get("description", ""),
                 "category": (spec.get("category") or DEFAULT_CAT).get("cat_name", "电子资料"),
-                "price": f"{float(spec['price']):.2f}", "item_image": spec["images"][0]["url"],
+                "price": f"{disp_price:.2f}", "item_image": spec["images"][0]["url"],
+                "is_multi_spec": 1 if skus else 0,
             })
+            if skus:
+                with self.db.lock:
+                    self.db.conn.execute(
+                        "UPDATE item_info SET is_multi_spec = 1 WHERE cookie_id = ? AND item_id = ?",
+                        (cookie_id, item_id),
+                    )
+                    self.db.conn.commit()
         except Exception as exc:
             logger.warning(f"写入本地 item_info 失败: {exc}")
         self._set_local_status(cookie_id, item_id, "on_sale", newly_published=True)
@@ -465,6 +539,11 @@ class XianyuItemLifecycleService:
                 if images:
                     sets.append("item_image=?")
                     params.append(images[0]["url"])
+                if updates.get("skus"):
+                    sets.append("is_multi_spec=1")
+                    if payload.get("itemPriceDTO", {}).get("priceInCent"):
+                        sets.append("item_price=?")
+                        params.append(f"{float(payload['itemPriceDTO']['priceInCent']) / 100.0:.2f}")
                 if len(sets) > 1:
                     params.extend([cookie_id, str(item_id)])
                     c.execute(f"UPDATE item_info SET {', '.join(sets)} WHERE cookie_id=? AND item_id=?", tuple(params))
@@ -530,7 +609,7 @@ class XianyuItemLifecycleService:
             msg = res.get("message", "")
             if res.get("success"):
                 return {"already_polished": bool(res.get("already_polished")), "skipped_new": False, "message": msg}
-            if "IDLEITEM_POLISH_AGAIN" in msg:
+            if "IDLEITEM_POLISH_AGAIN" in msg or "POLISH_DUPLICATE" in msg or "一天只能擦亮一次" in msg:
                 return {"already_polished": True, "skipped_new": False, "message": msg}
             if "SESSION_EXPIRED" in msg or ("LOGIN" in msg.upper() and "FAIL_SYS" in msg):
                 raise AccountOfflineError("账号 Cookie 已失效，请重新扫码登录", [msg])

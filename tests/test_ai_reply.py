@@ -15,6 +15,8 @@ class AIReplyEngineTests(unittest.TestCase):
 
         self.assertIn("不要承诺库存", prompt)
         self.assertIn("资深电商卖家", prompt)
+        self.assertIn("先直接回答买家当前的问题", prompt)
+        self.assertIn("自然引导直接拍下", prompt)
 
     def test_reply_is_normalized_and_limited(self):
         reply = self.engine._normalize_reply('  "你好，   现货可拍。"  ')

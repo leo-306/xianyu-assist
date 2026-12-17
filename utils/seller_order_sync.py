@@ -202,11 +202,21 @@ async def sync_account_orders(
         expected = await api.get_expected_order_total()
         result["expected"] = expected
 
+        fatal_sync_error = False
         try:
             items = await api.iter_sold_orders(rows_per_page=50)
         except SellerApiError as exc:
             logger.warning(f"【{cookie_id}】卖出订单拉取失败: {exc}")
             items = []
+            err_text = str(exc).upper()
+            if (
+                "PERMISSION_EXCEPTION" in err_text
+                or "无权限访问" in str(exc)
+                or "FAIL_SYS_SESSION_EXPIRED" in err_text
+                or "SESSION过期" in err_text
+                or "RGV587" in err_text
+            ):
+                fatal_sync_error = True
 
         seen = set()
         for item in items:
@@ -232,8 +242,8 @@ async def sync_account_orders(
                 f"服务端角标为 {expected} 单"
             )
 
-        # 补全订单列表已查不到的历史归档单
-        if include_refund_history:
+        # 补全订单列表已查不到的历史归档单（若主列表已报无权限/Session过期/风控则直接跳过，避免无效请求）
+        if include_refund_history and not fatal_sync_error:
             try:
                 refunds = await api.iter_refund_orders(rows_per_page=50)
             except SellerApiError as exc:

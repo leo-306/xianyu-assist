@@ -920,7 +920,7 @@ class XianyuLive:
 
         # Cookie刷新定时任务
         self.cookie_refresh_task = None
-        self.cookie_refresh_interval = 1200  # 1小时 = 3600秒
+        self.cookie_refresh_interval = 10800  # 3小时，避免每20分钟高频启无头浏览器和上传测试图增加风控暴露面
         self.last_cookie_refresh_time = 0
         self.cookie_refresh_lock = asyncio.Lock()  # 使用Lock防止重复执行Cookie刷新
         self.cookie_refresh_enabled = True  # 是否启用Cookie刷新功能
@@ -2219,6 +2219,19 @@ class XianyuLive:
                             # 卡券全部发送后才记录系统已发货；订单状态只在闲鱼确认成功后推进。
                             self.mark_delivery_sent(order_id, update_order_status=platform_confirmed)
                             try:
+                                from app.ai_reply_engine import ai_reply_engine
+                                ai_reply_engine.record_external_message(
+                                    chat_id,
+                                    self.cookie_id,
+                                    send_user_id,
+                                    item_id,
+                                    "assistant",
+                                    "已为您自动发货，网盘链接/资料已发送，请查收。",
+                                    intent="auto_delivery",
+                                )
+                            except Exception:
+                                pass
+                            try:
                                 db_manager.insert_or_update_order(
                                     order_id=order_id,
                                     system_shipped=True,
@@ -2640,14 +2653,22 @@ class XianyuLive:
                     if isinstance(res_json, dict):
                         res_json_str = json.dumps(res_json, ensure_ascii=False, separators=(',', ':'))
                         session_expired = 'Session过期' in res_json_str
-                        token_expired = '令牌过期' in res_json_str
+                        # 扫码刚拿到的初始 Cookie 不含 _m_h5_tk，首次请求会返回
+                        # FAIL_SYS_TOKEN_EMPTY::令牌为空 并在响应头下发新令牌，与令牌过期同样可自动重试恢复
+                        token_expired = (
+                            '令牌过期' in res_json_str
+                            or '令牌为空' in res_json_str
+                            or 'FAIL_SYS_TOKEN_EMPTY' in res_json_str
+                            or 'FAIL_SYS_TOKEN_EXOIRED' in res_json_str
+                            or 'FAIL_SYS_TOKEN_EXPIRED' in res_json_str
+                        )
 
                         if token_expired and not session_expired:
                             # 令牌已随本次响应更新，直接带新令牌重试。必须递增计数：
                             # 递归上限由 refresh_token 开头的
                             # max_captcha_verification_count 统一把关。
                             logger.warning(
-                                f"【{self.cookie_id}】签名令牌过期（可恢复），"
+                                f"【{self.cookie_id}】签名令牌过期/为空（可恢复），"
                                 f"带新令牌重试第 {captcha_retry_count + 1} 次"
                             )
                             return await self.refresh_token(captcha_retry_count + 1)
@@ -6990,7 +7011,23 @@ class XianyuLive:
         }
         await ws.send(json.dumps(msg))
 
+    @staticmethod
+    def _sanitize_outbound_text(text):
+        """脱敏闲鱼会静默吞掉的外链（如 https://github.com/owner/repo -> github 链接：owner/repo）。"""
+        if not isinstance(text, str) or not text:
+            return text
+        sanitized = re.sub(
+            r'https?://(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)(?:/[^\s，。,;；)）]*)?',
+            r'github 链接：\1',
+            text,
+            flags=re.IGNORECASE,
+        )
+        # 避免出现重复的“github 链接：github 链接：”
+        sanitized = re.sub(r'(github\s*(?:链接|地址)\s*[:：]\s*){2,}', 'github 链接：', sanitized, flags=re.IGNORECASE)
+        return sanitized
+
     async def send_msg(self, ws, cid, toid, text):
+        text = self._sanitize_outbound_text(text)
         text = {
             "contentType": 1,
             "text": {
@@ -8313,11 +8350,15 @@ class XianyuLive:
                                 logger.info(f"【{self.cookie_id}】✅ 密码登录刷新成功，Cookie已更新")
                             else:
                                 logger.warning(f"【{self.cookie_id}】⚠️ 密码登录刷新失败，Cookie可能仍然无效")
-                                # 发送通知
-                                await self.send_token_refresh_notification(
-                                    f"Cookie验证失败且密码登录刷新也失败\n验证详情: {validation_result['details']}",
-                                    "cookie_validation_failed"
-                                )
+                                # 仅在账号确实配置了用户名和密码时补充发送验证失败通知；
+                                # 未配置凭证时 _try_password_login_refresh 内部已发过一次 no_credentials 通知，避免连续双发告警
+                                from app.db_manager import db_manager
+                                _acc_info = db_manager.get_cookie_details(self.cookie_id) or {}
+                                if _acc_info.get('username') and _acc_info.get('password'):
+                                    await self.send_token_refresh_notification(
+                                        f"Cookie验证失败且密码登录刷新也失败\n验证详情: {validation_result['details']}",
+                                        "cookie_validation_failed"
+                                    )
                         else:
                             logger.info(f"【{self.cookie_id}】✅ Cookie验证通过: {validation_result['details']}")
                             
@@ -9986,6 +10027,15 @@ class XianyuLive:
 
             # 检查该chat_id是否处于暂停状态
             if pause_manager.is_chat_paused(chat_id, self.cookie_id):
+                # 人工接管期间仍把买家消息写入上下文，避免恢复 AI 回复后遗漏人工沟通阶段的信息
+                try:
+                    from app.ai_reply_engine import ai_reply_engine
+                    ai_reply_engine.record_external_message(
+                        chat_id, self.cookie_id, send_user_id, item_id,
+                        "user", send_message, intent="paused_user",
+                    )
+                except Exception:
+                    pass
                 remaining_time = pause_manager.get_remaining_pause_time(chat_id, self.cookie_id)
                 remaining_minutes = remaining_time // 60
                 remaining_seconds = remaining_time % 60
@@ -10223,6 +10273,20 @@ class XianyuLive:
                 else:
                     # 普通文本消息
                     await self.send_msg(websocket, chat_id, send_user_id, reply)
+                    # 非 AI 策略（关键词/默认/API）发出的回复与对应买家提问也写入上下文，保证后续 AI 对话连贯
+                    if reply_strategy in ("keyword", "default", "api"):
+                        try:
+                            from app.ai_reply_engine import ai_reply_engine
+                            ai_reply_engine.record_external_message(
+                                chat_id, self.cookie_id, send_user_id, item_id,
+                                "user", send_message, intent=reply_strategy,
+                            )
+                            ai_reply_engine.record_external_message(
+                                chat_id, self.cookie_id, send_user_id, item_id,
+                                "assistant", reply, intent=reply_strategy,
+                            )
+                        except Exception:
+                            pass
                     if not reply_send_failed:
                         self._update_reply_decision_log(
                             log_id,
@@ -10548,6 +10612,16 @@ class XianyuLive:
             # 判断消息方向
             if send_user_id == self.myid:
                 logger.info(f"[{msg_time}] 【手动发出】 商品({item_id}): {send_message}")
+
+                # 将卖家手动回复同步写入 AI 对话上下文（内置短时去重，避免重复记录系统自动回复的回显）
+                try:
+                    from app.ai_reply_engine import ai_reply_engine
+                    ai_reply_engine.record_external_message(
+                        chat_id, self.cookie_id, self.myid, item_id,
+                        "assistant", send_message, intent="manual",
+                    )
+                except Exception:
+                    pass
 
                 # 暂停该chat_id的自动回复10分钟
                 pause_manager.pause_chat(chat_id, self.cookie_id)

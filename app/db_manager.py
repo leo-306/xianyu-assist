@@ -177,7 +177,7 @@ class DBManager:
                 max_bargain_rounds INTEGER DEFAULT 3,
                 context_enabled BOOLEAN DEFAULT TRUE,
                 context_message_limit INTEGER DEFAULT 12,
-                context_expire_minutes INTEGER DEFAULT 120,
+                context_expire_minutes INTEGER DEFAULT 1440,
                 custom_prompts TEXT,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -2869,7 +2869,7 @@ class DBManager:
                     settings.get('max_bargain_rounds', 3),
                     settings.get('context_enabled', True),
                     max(2, min(30, int(settings.get('context_message_limit', 12)))),
-                    max(5, min(1440, int(settings.get('context_expire_minutes', 120)))),
+                    max(5, min(10080, int(settings.get('context_expire_minutes', 1440)))),
                     settings.get('custom_prompts', '')
                 ))
                 self.conn.commit()
@@ -2930,7 +2930,7 @@ class DBManager:
                         'max_bargain_rounds': result[7],
                         'context_enabled': bool(result[8]),
                         'context_message_limit': result[9] or 12,
-                        'context_expire_minutes': result[10] or 120,
+                        'context_expire_minutes': result[10] or 1440,
                         'custom_prompts': result[11]
                     }
                 else:
@@ -2946,7 +2946,7 @@ class DBManager:
                         'max_bargain_rounds': 3,
                         'context_enabled': True,
                         'context_message_limit': 12,
-                        'context_expire_minutes': 120,
+                        'context_expire_minutes': 1440,
                         'custom_prompts': ''
                     }
             except Exception as e:
@@ -2962,7 +2962,7 @@ class DBManager:
                     'max_bargain_rounds': 3,
                     'context_enabled': True,
                     'context_message_limit': 12,
-                    'context_expire_minutes': 120,
+                    'context_expire_minutes': 1440,
                     'custom_prompts': ''
                 }
 
@@ -7284,17 +7284,25 @@ class DBManager:
                         return False
 
                 # 检查订单是否已存在
-                cursor.execute("SELECT order_id FROM orders WHERE order_id = ?", (order_id,))
+                cursor.execute(
+                    "SELECT order_id, item_id, order_status, created_at FROM orders WHERE order_id = ?",
+                    (order_id,),
+                )
                 existing = cursor.fetchone()
 
                 if existing:
+                    existing_item_id, existing_status, existing_created_at = existing[1], existing[2], existing[3]
                     # 更新现有订单
                     update_fields = []
                     update_values = []
 
-                    if item_id is not None:
-                        update_fields.append("item_id = ?")
-                        update_values.append(item_id)
+                    if item_id is not None and str(item_id).strip():
+                        # 防止非聊天系统消息误提取的 chat_id 覆盖已有真实商品ID
+                        incoming_item_id = str(item_id).strip()
+                        incoming_chat_id = str(chat_id).strip() if chat_id is not None else ""
+                        if not (existing_item_id and incoming_chat_id and incoming_item_id == incoming_chat_id):
+                            update_fields.append("item_id = ?")
+                            update_values.append(incoming_item_id)
                     if buyer_id is not None:
                         update_fields.append("buyer_id = ?")
                         update_values.append(buyer_id)
@@ -7310,19 +7318,22 @@ class DBManager:
                     if amount is not None:
                         update_fields.append("amount = ?")
                         update_values.append(amount)
-                    if order_status is not None:
-                        update_fields.append("order_status = ?")
-                        update_values.append(order_status)
+                    if order_status is not None and str(order_status).strip():
+                        # 防止页面抓取失败时用 unknown 回退覆盖已有明确订单状态
+                        incoming_status = str(order_status).strip()
+                        if not (incoming_status == "unknown" and existing_status and existing_status != "unknown"):
+                            update_fields.append("order_status = ?")
+                            update_values.append(incoming_status)
                     if cookie_id is not None:
                         update_fields.append("cookie_id = ?")
                         update_values.append(cookie_id)
                     if is_bargain is not None:
                         update_fields.append("is_bargain = ?")
                         update_values.append(1 if is_bargain else 0)
-                    if created_at is not None:
-                        # 更新创建时间（仅当明确提供时）
+                    if created_at is not None and str(created_at).strip():
+                        # 仅当提供非空创建时间时更新，避免空字符串覆盖已有时间
                         update_fields.append("created_at = ?")
-                        update_values.append(created_at)
+                        update_values.append(str(created_at).strip())
                     if receiver_name is not None:
                         update_fields.append("receiver_name = ?")
                         update_values.append(receiver_name)

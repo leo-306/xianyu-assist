@@ -270,6 +270,14 @@ class BuyerFollowupService:
                     self._record_sent(
                         cookie_id, cand["chat_id"], cand["buyer_id"], cand["item_id"], cand["message_text"], wall_now
                     )
+                    try:
+                        from app.ai_reply_engine import ai_reply_engine
+                        ai_reply_engine.record_external_message(
+                            cand["chat_id"], cookie_id, cand["buyer_id"], cand["item_id"],
+                            "assistant", cand["message_text"], intent="followup",
+                        )
+                    except Exception:
+                        pass
                     sent += 1
                     details.append({**cand, "sent": True})
                     logger.info(f"【{cookie_id}】已向未拍买家 {cand['buyer_id']}（会话 {cand['chat_id']}）发送温和跟进")

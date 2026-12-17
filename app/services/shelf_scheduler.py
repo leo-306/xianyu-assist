@@ -35,6 +35,7 @@ from app.services.item_publisher import (
     upgrade_catalog_gemini_cover,
 )
 from app.services.buyer_followup import BuyerFollowupService
+from app.services.auto_republish import AutoRepublishService
 from app.services.open_api_store import OpenApiStore
 from app.services.item_metrics_monitor import ItemMetricsMonitor, metrics_overview
 from app.services.delivery_link_checker import refresh_delivery_rules
@@ -74,6 +75,9 @@ DEFAULT_ACCOUNT_CFG = {
     "followup_window_end": "22:30",
     "followup_cooldown_days": 7,
     "followup_template": "",
+    "auto_republish_enabled": False,
+    "auto_republish_delay_minutes": 5,
+    "auto_republish_daily_limit": 10,
 }
 
 
@@ -99,6 +103,7 @@ class ShelfScheduler:
         self.ops_notifier = OpsNotifier(db)
         self.metrics_monitor = ItemMetricsMonitor(db, store, lifecycle, self._notify_ops)
         self.followup_service = BuyerFollowupService(db)
+        self.republish_service = AutoRepublishService(db, store, lifecycle, notify=self._notify_ops)
         self._metrics_checked = {}
         self._delivery_checked = {}
         self.last_run: Dict[str, Any] = {}
@@ -448,6 +453,10 @@ class ShelfScheduler:
                     fu_rep = await self.followup_service.process_account(cookie_id, cfg, now=now)
                     if fu_rep.get("sent"):
                         report[f"{cookie_id}:followup"] = fu_rep
+                if cfg.get("auto_republish_enabled"):
+                    rp_rep = await self.republish_service.process_account(cookie_id, cfg)
+                    if rp_rep.get("republished") or rp_rep.get("details"):
+                        report[f"{cookie_id}:republish"] = rp_rep
                 today = (now or datetime.now()).strftime("%Y-%m-%d")
                 if cfg["stale_enabled"] and self._stale_checked_day.get(cookie_id) != today:
                     self._stale_checked_day[cookie_id] = today

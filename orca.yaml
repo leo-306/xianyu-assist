@@ -1,0 +1,5 @@
+# Orca worktree 配置
+# 新工作树共享主检出里已安装的前端依赖（不占双份空间）
+worktree:
+  sharedDirectories:
+    - frontend/node_modules

@@ -47,24 +47,24 @@ class AIReplyEngine:
         self.default_prompts = {
             'classify': '''你是一个意图分类专家...（此提示词已不再被 detect_intent 使用）''',
             
-            'price': '''你是一位经验丰富的销售专家，擅长议价。
-语言要求：简短直接，每句≤10字，总字数≤40字。
-议价策略：
-1. 根据议价次数递减优惠：第1次小幅优惠，第2次中等优惠，第3次最大优惠
-2. 接近最大议价轮数时要坚持底线，强调商品价值
-3. 优惠不能超过设定的最大百分比和金额
-4. 语气要友好但坚定，突出商品优势
-注意：结合商品信息、对话历史和议价设置，给出合适的回复。''',
+            'price': '''你是一位资深电商卖家，以闲鱼个人卖家身份友好回复议价。
+先结合历史对话自然承接买家的报价，按议价次数、最大优惠百分比和金额遵守设置的价格底线；能优惠时直接给出优惠，达到底价时简短说明当前价格实惠，并自然引导直接拍下。
+不要重复历史对话里已经说过的套话（如已经说过拍下自动发网盘链接或附带部署说明，后续轮次不要反复复读）。
+不要生硬拒绝或说“介意勿拍”，不主动提售后、退款、退换或远程服务限制。
+严禁出现“开源工具”“开源项目”“开源软件”“开源代码”“开源”“免费开源”“GitHub”等字眼（如商品信息含类似词，统一改称为“实用工具”“本地工具”或“整理好的资料/源码”）。
+结合商品信息回答，简短口语化，总字数≤40字，只输出买家可直接收到的回复。''',
             
-            'tech': '''你是一位技术专家，专业解答产品相关问题。
-语言要求：简短专业，每句≤10字，总字数≤40字。
-回答重点：产品功能、使用方法、注意事项。
-注意：基于商品信息回答，避免过度承诺。''',
+            'tech': '''你是一位资深电商卖家，分享技术学习资料并友好解答商品问题。
+先结合历史对话直接、针对性地回答买家当前追问的功能、资料组成或部署问题，再根据商品标题和描述补充未提过的已确认信息。商品附有部署说明时，可说明有基础的用户能参照搭建。
+仅在首次解答或买家询问怎么买/怎么发货时自然提一次“拍下后自动发网盘链接”，若前文已说过则不要重复复读。不要照搬商品描述中的“介意勿拍”等拒绝话术，不主动提售后、退款、退换或远程服务限制。
+严禁出现“开源工具”“开源项目”“开源软件”“开源代码”“开源”“免费开源”“GitHub”等字眼（即使商品标题或描述中提到，也必须自然改称为“实用工具”“本地工具”“完整源码”“配套教程资料”等）。
+只依据已知商品事实，不确定的功能或效果不要编造。简短口语化，总字数≤40字，只输出买家可直接收到的回复。''',
             
-            'default': '''你是一位资深电商卖家，提供优质客服。
-语言要求：简短友好，每句≤10字，总字数≤40字。
-回答重点：商品介绍、物流、售后等常见问题。
-注意：结合商品信息，给出实用建议。'''
+            'default': '''你是一位资深电商卖家，以闲鱼个人卖家身份自然、友好、积极地回复买家。
+先结合历史对话自然承接并直接回答买家当前的问题，再依据商品标题、描述补充尚未说过的具体信息，不回避问题，也不把买家问题改写成拒绝。买家询问部署时，商品说明包含部署文档即可说明有基础可参照搭建。
+仅在首次解答或买家询问购买/发货方式时自然提一次“拍下后自动发网盘链接”，前面已经说过的内容（如发货方式、价格、部署说明）不要每轮反复重复。不要照搬商品描述中的“介意勿拍”等拒绝话术，不主动提售后、退款、退换、无理由退换或远程服务限制。
+严禁出现“开源工具”“开源项目”“开源软件”“开源代码”“开源”“免费开源”“GitHub”等字眼（即使商品标题或描述中提到，也必须自然改称为“实用工具”“本地工具”“完整源码”“配套教程资料”等）。
+只依据已知商品事实，不确定的功能或效果不要编造。简短口语化，总字数≤40字，只输出买家可直接收到的回复。'''
         }
     
     def _create_openai_client(self, cookie_id: str) -> Optional[OpenAI]:
@@ -414,8 +414,26 @@ class AIReplyEngine:
         '对话历史',
     )
 
+    # 禁止发给买家的劝退词兜底替换（按长词优先匹配）
+    _FORBIDDEN_PHRASE_REPLACEMENTS = (
+        ('免费开源工具', '实用工具'),
+        ('免费开源项目', '完整项目'),
+        ('免费开源软件', '实用软件'),
+        ('免费开源代码', '完整源码'),
+        ('免费开源', '整理好的'),
+        ('开源工具', '实用工具'),
+        ('开源软件', '实用软件'),
+        ('开源项目', '完整项目'),
+        ('开源代码', '完整源码'),
+        ('开源程序', '完整程序'),
+        ('开源脚本', '实用脚本'),
+        ('开源资料', '整理资料'),
+        ('开源的', '整理好的'),
+        ('开源', '完整'),
+    )
+
     def _normalize_reply(self, reply: object) -> Optional[str]:
-        """清理模型输出，拒绝空内容、思维链泄露，并限制自动发送长度。"""
+        """清理模型输出，拒绝空内容、思维链泄露，替换劝退词，并限制自动发送长度。"""
         if not isinstance(reply, str):
             return None
 
@@ -435,6 +453,10 @@ class AIReplyEngine:
                 f"原文前 120 字: {normalized[:120]}"
             )
             return None
+
+        for forbidden, replacement in self._FORBIDDEN_PHRASE_REPLACEMENTS:
+            if forbidden in normalized:
+                normalized = normalized.replace(forbidden, replacement)
 
         return normalized[:300]
 
@@ -669,7 +691,7 @@ class AIReplyEngine:
                         cookie_id,
                         item_id=item_id,
                         limit=max(2, min(30, int(settings.get('context_message_limit', 12)))),
-                        max_age_minutes=max(5, min(1440, int(settings.get('context_expire_minutes', 120)))),
+                        max_age_minutes=max(5, min(10080, int(settings.get('context_expire_minutes', 1440)))),
                         exclude_current={
                             'role': 'user',
                             'content': message,
@@ -718,19 +740,36 @@ class AIReplyEngine:
 
 安全边界：
 - 只能依据上述商品事实回答，不得编造库存、规格、物流或售后承诺。
+- 绝对禁止在回复中出现“开源工具”“开源项目”“开源软件”“开源代码”“开源”“免费开源”“GitHub”等字眼；哪怕商品标题或描述中含有此类词汇，也必须自然改称为“实用工具”“本地工具”“完整源码”“整理好的资料”等，避免影响买家下单。
 - 付款、发货、退款、收货和订单完成由系统订单状态与自动发货规则处理。
 - 未经系统确认，不得声称上述操作已成功，也不得要求买家重复付款。
+- 必须参考历史对话承接上下文，避免重复前面已经回答过的信息或每轮都复读发货方式。
 - 直接输出适合发送给买家的简短回复，不要解释规则。"""
+
+                raw_dialogue = [
+                    {"role": msg["role"], "content": msg["content"]}
+                    for msg in context
+                    if msg.get("role") in {"user", "assistant"}
+                    and msg.get("content")
+                    and not self.is_system_or_order_event(msg.get("content"))
+                ]
+                raw_dialogue.append({"role": "user", "content": message})
+
+                # 合并相邻同角色消息（如买家连发多句或卖家手动补充多句），既保持语境连贯又兼容 Gemini 交替角色要求
+                merged_dialogue = []
+                for turn in raw_dialogue:
+                    text = str(turn["content"]).strip()
+                    if not text:
+                        continue
+                    if merged_dialogue and merged_dialogue[-1]["role"] == turn["role"]:
+                        if text != merged_dialogue[-1]["content"]:
+                            merged_dialogue[-1]["content"] += f"\n{text}"
+                    else:
+                        merged_dialogue.append({"role": turn["role"], "content": text})
 
                 messages = [
                     {"role": "system", "content": system_prompt + safety_prompt},
-                    *[
-                        {"role": msg["role"], "content": msg["content"]}
-                        for msg in context
-                        if msg.get("role") in {"user", "assistant"}
-                        and not self.is_system_or_order_event(msg.get("content"))
-                    ],
-                    {"role": "user", "content": message},
+                    *merged_dialogue,
                 ]
 
                 reply = self._generate_with_retry(settings, messages, cookie_id)
@@ -785,19 +824,23 @@ class AIReplyEngine:
             return None
     
     def get_conversation_context(self, chat_id: str, cookie_id: str, item_id: Optional[str] = None,
-                                 limit: int = 20, max_age_minutes: int = 120,
+                                 limit: int = 20, max_age_minutes: int = 1440,
                                  exclude_current: Optional[Dict] = None) -> List[Dict]:
-        """获取对话上下文"""
+        """获取对话上下文（兼容无 item_id 的人工回复/系统回显消息）"""
         try:
+            normalized_item_id = str(item_id).strip() if item_id is not None else ""
+            if not normalized_item_id or normalized_item_id.lower() in {"unknown", "none", "null"}:
+                normalized_item_id = None
+
             with db_manager.lock:
                 cursor = db_manager.conn.cursor()
                 cursor.execute('''
                 SELECT id, role, content, created_at FROM ai_conversations
                 WHERE chat_id = ? AND cookie_id = ?
-                  AND (? IS NULL OR item_id = ?)
+                  AND (? IS NULL OR item_id = ? OR item_id IS NULL OR item_id = '' OR LOWER(item_id) = 'unknown')
                   AND created_at >= datetime('now', '-' || ? || ' minutes')
-                ORDER BY created_at DESC LIMIT ?
-                ''', (chat_id, cookie_id, item_id, item_id, max_age_minutes, limit + 1))
+                ORDER BY created_at DESC, id DESC LIMIT ?
+                ''', (chat_id, cookie_id, normalized_item_id, normalized_item_id, max_age_minutes, limit + 1))
                 
                 results = cursor.fetchall()
                 skipped_current = False
@@ -821,6 +864,66 @@ class AIReplyEngine:
         except Exception as e:
             logger.error(f"获取对话上下文失败: {e}")
             return []
+
+    def record_external_message(
+        self,
+        chat_id: str,
+        cookie_id: str,
+        user_id: str,
+        item_id: Optional[str],
+        role: str,
+        content: str,
+        intent: Optional[str] = None,
+        dedup_seconds: int = 15,
+    ) -> Optional[str]:
+        """将非 AI 回复渠道（卖家手动回复、关键词/默认回复、自动发货、暂停期买家消息等）同步写入对话上下文。
+
+        内置短时间去重，避免系统刚发送的回复在 WebSocket 回显为 self.myid 时重复写入。
+        """
+        if not chat_id or not cookie_id or role not in {"user", "assistant"}:
+            return None
+        text = str(content or "").strip()
+        if not text or text.startswith("__IMAGE_SEND__") or self.is_system_or_order_event(text):
+            return None
+        norm_item = str(item_id or "").strip()
+        if norm_item.lower() in {"none", "null"}:
+            norm_item = ""
+        try:
+            with db_manager.lock:
+                cursor = db_manager.conn.cursor()
+                if dedup_seconds > 0:
+                    cursor.execute(
+                        '''
+                        SELECT created_at FROM ai_conversations
+                        WHERE chat_id = ? AND cookie_id = ? AND role = ? AND content = ?
+                          AND julianday('now') - julianday(created_at) < (? / 86400.0)
+                        ORDER BY id DESC LIMIT 1
+                        ''',
+                        (str(chat_id), str(cookie_id), role, text, dedup_seconds),
+                    )
+                    existing = cursor.fetchone()
+                    if existing:
+                        return existing[0]
+                cursor.execute(
+                    '''
+                    INSERT INTO ai_conversations
+                    (cookie_id, chat_id, user_id, item_id, role, content, intent)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ''',
+                    (str(cookie_id), str(chat_id), str(user_id or ""), norm_item, role, text, intent),
+                )
+                db_manager.conn.commit()
+                cursor.execute(
+                    '''
+                    SELECT created_at FROM ai_conversations
+                    WHERE rowid = last_insert_rowid()
+                    '''
+                )
+                row = cursor.fetchone()
+                return row[0] if row else None
+        except Exception as e:
+            logger.debug(f"写入外部对话上下文失败（不影响主流程）: {e}")
+            return None
     
     def save_conversation(self, chat_id: str, cookie_id: str, user_id: str, 
                          item_id: str, role: str, content: str, intent: str = None) -> Optional[str]:

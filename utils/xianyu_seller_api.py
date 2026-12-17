@@ -41,6 +41,21 @@ class SellerApiError(Exception):
         super().__init__(f"{api} 调用失败: {'; '.join(ret) if ret else '未知错误'}")
 
 
+def _is_fatal_pagination_error(exc: SellerApiError) -> bool:
+    """判断错误是否应立即中止翻页（无权限、Session过期或触发风控，重试和翻下一页无意义且加剧风控）。"""
+    text = str(exc)
+    upper = text.upper()
+    if (
+        "PERMISSION_EXCEPTION" in upper
+        or "无权限访问" in text
+        or "FAIL_SYS_SESSION_EXPIRED" in upper
+        or "SESSION过期" in upper
+        or "RGV587" in upper
+    ):
+        return True
+    return risk_control.is_risk_control_error(text)
+
+
 def _sku_row_name(row: Dict[str, Any]) -> str:
     """把 SKU 行的 propertyList 拼成展示名，多属性用 " / " 连接。"""
     properties = row.get("propertyList") or row.get("properties") or []
@@ -464,6 +479,11 @@ class XianyuSellerAPI:
                     )
                     break
                 except SellerApiError as exc:
+                    if _is_fatal_pagination_error(exc):
+                        logger.warning(
+                            f"【{self.cookie_id}】第 {page} 页遇到不可重试错误，立即中止订单翻页: {exc}"
+                        )
+                        raise
                     if attempt == 2:
                         logger.warning(
                             f"【{self.cookie_id}】第 {page} 页拉取失败（已重试 3 次）: {exc}"

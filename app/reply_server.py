@@ -6453,7 +6453,7 @@ class AIReplySettings(BaseModel):
     max_bargain_rounds: int = 3
     context_enabled: bool = True
     context_message_limit: int = 12
-    context_expire_minutes: int = 120
+    context_expire_minutes: int = 1440
     custom_prompts: str = ""
 
 
@@ -6541,7 +6541,7 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
             2, min(30, settings.context_message_limit)
         )
         settings_dict['context_expire_minutes'] = max(
-            5, min(1440, settings.context_expire_minutes)
+            5, min(10080, settings.context_expire_minutes)
         )
         if not settings_dict.get('api_key'):
             settings_dict['api_key'] = db_manager.get_account_ai_api_key(cookie_id)

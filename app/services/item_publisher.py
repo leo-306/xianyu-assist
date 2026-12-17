@@ -134,6 +134,67 @@ def bind_delivery(db, cookie_id: str, item_id: str, title: str, content: str,
     return {"card_id": card_id, "delivery_rule_id": rule_id}
 
 
+def bind_multi_spec_delivery(
+    db,
+    cookie_id: str,
+    item_id: str,
+    title: str,
+    skus: List[Dict[str, Any]],
+    fallback_content: str = "",
+) -> Dict[str, Any]:
+    """为多规格商品按 SKU 分别创建/绑定自动发货卡券。"""
+    user_id = db.get_cookie_owner_user(cookie_id)
+    if user_id is None:
+        raise ValidationFailure(f"无法解析账号 {cookie_id} 归属用户")
+    variants: List[Dict[str, Any]] = []
+    first_card_id: Optional[int] = None
+    for s in skus:
+        spec_name = str(s.get("spec_name") or "版本").strip() or "版本"
+        spec_value = str(s.get("spec_value") or "").strip()
+        if not spec_value:
+            continue
+        content = str(s.get("delivery_content") or fallback_content or "").strip()
+        if not content:
+            continue
+        sec_name = str(s.get("second_spec_name") or "").strip()
+        sec_val = str(s.get("second_spec_value") or "").strip()
+        disp = f"{spec_name}:{spec_value}" + (f" / {sec_name}:{sec_val}" if sec_name and sec_val else "")
+        card_id = db.create_card(
+            name=f"OpenAPI-{item_id}-{spec_value[:18]}",
+            card_type="text",
+            text_content=content,
+            description=f"OpenAPI 多规格自动创建 ({title[:30]} | {disp})",
+            enabled=True,
+            is_multi_spec=True,
+            spec_name=spec_name,
+            spec_value=spec_value,
+            user_id=user_id,
+        )
+        if first_card_id is None:
+            first_card_id = card_id
+        variants.append({
+            "display_name": disp,
+            "spec_name": spec_name,
+            "spec_value": spec_value,
+            "card_id": card_id,
+            "delivery_count": 1,
+            "enabled": True,
+            "binding_enabled": True,
+        })
+    if not variants:
+        return {"card_id": None, "delivery_rule_id": None}
+    if hasattr(db, "save_item_delivery_config"):
+        db.save_item_delivery_config(
+            user_id=user_id,
+            cookie_id=cookie_id,
+            item_id=str(item_id),
+            enabled=True,
+            is_multi_spec=True,
+            variants=variants,
+        )
+    return {"card_id": first_card_id, "delivery_rule_id": None}
+
+
 async def create_item(
     lifecycle: XianyuItemLifecycleService, store: OpenApiStore, db, req: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -167,18 +228,33 @@ async def create_item(
         raise ValidationFailure("未提供图片：请传 images，或将 cover_mode 设为 template_card/ai_card/gemini_raw")
 
     loc = req.get("location") or default_location(db)
+    raw_skus = req.get("skus") or None
+    if raw_skus:
+        for s in raw_skus:
+            if s.get("image_url") and not str(s["image_url"]).startswith("http"):
+                up_sku = await lifecycle.upload_item_image(cookie_id, s["image_url"])
+                s["image_url"] = up_sku["url"]
     published = await lifecycle.publish_item(cookie_id, {
         "title": res.final_title, "description": res.final_description, "price": req["price"],
         "orig_price": req.get("orig_price") or 0, "quantity": req.get("quantity", 1),
         "free_shipping": req.get("free_shipping", True), "category": req.get("category"),
-        "location": loc, "images": uploaded})
+        "location": loc, "images": uploaded, "skus": raw_skus})
 
     out: Dict[str, Any] = {
         **published, "final_title": res.final_title, "final_description": res.final_description,
         "uploaded_images": [u["url"] for u in uploaded], "compliance": res.compliance,
         "warnings": list(res.warnings), "delivery_rule_id": None, "card_id": None}
     bind = req.get("delivery_bind")
-    if bind and bind.get("enabled") and bind.get("content"):
+    fallback_content = (bind or {}).get("content", "") if (bind and bind.get("enabled")) else ""
+    if raw_skus and (any(s.get("delivery_content") for s in raw_skus) or fallback_content):
+        try:
+            out.update(bind_multi_spec_delivery(
+                db, cookie_id, published["item_id"], res.final_title, raw_skus, fallback_content=fallback_content
+            ))
+        except Exception as exc:
+            logger.error(f"商品 {published['item_id']} 多规格绑定发货失败: {exc}")
+            out["warnings"].append(f"商品已发布，但多规格绑定自动发货失败: {exc}")
+    elif bind and bind.get("enabled") and bind.get("content"):
         try:
             out.update(bind_delivery(db, cookie_id, published["item_id"], res.final_title,
                                      bind["content"], bind.get("card_type", "text")))

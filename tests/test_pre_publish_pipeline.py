@@ -89,3 +89,46 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIsNotNone(r_on.secondary_image_bytes)
         self.assertTrue(r_on.secondary_image_bytes.startswith(b"\xff\xd8"))
+
+    async def test_cover_prompt_sanitizes_yellow_brand_words_even_in_raw_mode(self):
+        captured_prompts = []
+
+        async def fake_gemini(prompt: str) -> bytes:
+            captured_prompts.append(prompt)
+            return b"\xff\xd8fake-jpeg"
+
+        cfg = PrePublishPipelineConfig(
+            compliance_mode="strict",
+            title_mode="raw",
+            description_mode="raw",
+            cover_mode="gemini_raw",
+        )
+        res = await run_pipeline(
+            cfg,
+            "OpenAI人工智能问答记录系统学习参考",
+            "本地前端学习参考",
+            ai_fn=lambda p, m: "副标题：ChatGPT问答整理\n亮点：含OpenAI模板\n亮点：结构清晰",
+            gemini_fn=fake_gemini,
+        )
+        self.assertEqual(res.cover_source, "gemini_ready")
+        self.assertEqual(len(captured_prompts), 1)
+        # 封面生图提示词中主标题/副标题/亮点部分的 OpenAI 与 ChatGPT 必须已被脱敏
+        prompt_head = captured_prompts[0].split("注意：")[0]
+        self.assertNotIn("OpenAI", prompt_head)
+        self.assertNotIn("ChatGPT", prompt_head)
+        self.assertIn("AI大模型", prompt_head)
+
+    async def test_cover_copy_red_word_is_blocked(self):
+        cfg = PrePublishPipelineConfig(
+            compliance_mode="strict",
+            title_mode="raw",
+            description_mode="raw",
+            cover_mode="ai_card",
+        )
+        with self.assertRaises(ComplianceRejectedError):
+            await run_pipeline(
+                cfg,
+                "前端效率小工具",
+                "学习工程",
+                ai_fn=lambda p, m: "副标题：自动签到助手\n亮点：每日刷积分\n亮点：省时省力",
+            )

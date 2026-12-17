@@ -93,6 +93,17 @@ class PrepareItemRequest(BaseModel):
     pipeline: Optional[PipelineInlineIn] = None
 
 
+class SkuItemIn(BaseModel):
+    spec_name: str = Field(default="版本", description="第一维规格名称，如 版本/套餐")
+    spec_value: str = Field(min_length=1, description="第一维规格值，如 源码自改版 / 代改名字祝福语版")
+    second_spec_name: Optional[str] = Field(default=None, description="可选第二维规格名称")
+    second_spec_value: Optional[str] = Field(default=None, description="可选第二维规格值")
+    price: float = Field(gt=0, description="该规格售价（元）")
+    quantity: int = Field(default=99, ge=1, le=9999, description="该规格库存")
+    delivery_content: Optional[str] = Field(default=None, description="该规格专属自动发货文案")
+    image_url: Optional[str] = Field(default=None, description="可选规格缩略图（URL或允许目录内本地路径）")
+
+
 class CreateItemOpenRequest(BaseModel):
     cookie_id: str
     publish_immediately: bool = True
@@ -105,6 +116,7 @@ class CreateItemOpenRequest(BaseModel):
     category: Optional[CategoryIn] = None
     location: Optional[LocationIn] = None
     images: List[str] = Field(default_factory=list, description="URL / Base64 / 允许目录内本地路径")
+    skus: Optional[List[SkuItemIn]] = Field(default=None, description="多规格 SKU 列表（可选）")
     delivery_bind: Optional[DeliveryBindIn] = None
     profile_id: Optional[int] = None
     pipeline: Optional[PipelineInlineIn] = Field(
@@ -164,6 +176,7 @@ class EditItemRequest(BaseModel):
     description: Optional[str] = None
     price: Optional[float] = Field(default=None, gt=0)
     images: List[str] = Field(default_factory=list)
+    skus: Optional[List[SkuItemIn]] = Field(default=None, description="多规格 SKU 列表（可选）")
 
 
 class ShelfResult(BaseModel):
@@ -537,14 +550,28 @@ def create_open_api_router(
             msg = "已存为本地待发草稿"
         return ok(CreateItemData(**{k: v for k, v in out.items() if k in CreateItemData.model_fields}), msg)
 
-    @router.put("/items/{item_id}", tags=[TAG_ITEMS], response_model=Envelope[ShelfResult], summary="编辑商品")
+    @router.put("/items/{item_id}", tags=[TAG_ITEMS], response_model=Envelope[ShelfResult], summary="编辑商品（支持多规格SKU）")
     @safe
     async def edit_item(item_id: str, req: EditItemRequest):
         _need_account(req.cookie_id)
         imgs = [await lifecycle.upload_item_image(req.cookie_id, s) for s in req.images] or None
+        skus_dump = [s.model_dump() for s in req.skus] if req.skus else None
+        if skus_dump:
+            for s in skus_dump:
+                if s.get("image_url") and not str(s["image_url"]).startswith("http"):
+                    up_sku = await lifecycle.upload_item_image(req.cookie_id, s["image_url"])
+                    s["image_url"] = up_sku["url"]
         r = await lifecycle.edit_item(
-            req.cookie_id, item_id, {"title": req.title, "description": req.description, "price": req.price}, imgs
+            req.cookie_id,
+            item_id,
+            {"title": req.title, "description": req.description, "price": req.price, "skus": skus_dump},
+            imgs,
         )
+        if skus_dump and any(s.get("delivery_content") for s in skus_dump):
+            item_row = db.get_item_info(req.cookie_id, item_id) or {}
+            item_publisher.bind_multi_spec_delivery(
+                db, req.cookie_id, item_id, req.title or item_row.get("item_title") or item_id, skus_dump
+            )
         return ok(ShelfResult(**r))
 
     @router.post(
@@ -830,6 +857,9 @@ class SchedulerAccountCfg(BaseModel):
     followup_window_end: str = Field(default="22:30", pattern=r"^\d{2}:\d{2}$")
     followup_cooldown_days: int = Field(default=7, ge=1, le=90)
     followup_template: str = Field(default="", max_length=200)
+    auto_republish_enabled: bool = False
+    auto_republish_delay_minutes: int = Field(default=5, ge=0, le=1440)
+    auto_republish_daily_limit: int = Field(default=10, ge=1, le=50)
 
 
 class DeliveryLinkCheckIn(BaseModel):
@@ -1102,6 +1132,21 @@ def create_open_api_admin_router(
             raise HTTPException(404, "账号不存在")
         cfg = scheduler.account_cfg(cookie_id)
         rep = await scheduler.followup_service.process_account(cookie_id, cfg, dry_run=dry_run)
+        return {"success": True, **rep}
+
+    @router.get("/republish/logs")
+    def republish_logs(cookie_id: Optional[str] = None, limit: int = 50, _: Dict = Depends(admin)):
+        return {
+            "success": True,
+            "logs": scheduler.republish_service.list_logs(cookie_id, limit=min(200, max(1, limit))),
+        }
+
+    @router.post("/republish/run/{cookie_id}")
+    async def republish_run(cookie_id: str, dry_run: bool = False, _: Dict = Depends(admin)):
+        if not db.get_cookie(cookie_id):
+            raise HTTPException(404, "账号不存在")
+        cfg = scheduler.account_cfg(cookie_id)
+        rep = await scheduler.republish_service.process_account(cookie_id, cfg, dry_run=dry_run)
         return {"success": True, **rep}
 
     @router.get("/radar/categories")

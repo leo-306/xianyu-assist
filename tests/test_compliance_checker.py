@@ -63,3 +63,24 @@ class ComplianceCheckerTests(unittest.TestCase):
         self.assertEqual(loaded.check("测试自定义红词").risk_level, "RED")
         self.assertEqual(loaded.check("测试自定义黄词").risk_level, "YELLOW")
         self.assertIn("合规词", loaded.sanitize("测试自定义黄词"))
+
+    def test_real_xianyu_ban_cases_blocked(self):
+        # 案例：WorkBuddy 自动签到 / 每日积分助手（曾触发单次 -20 分致 7 天封号）
+        r1 = self.c.check("【秒发】WorkBuddy自动签到助手", "WorkBuddy每日积分自动签到助手", mode="strict")
+        self.assertEqual(r1.risk_level, "RED")
+        self.assertTrue(r1.blocked)
+        # 案例：盗版考研网课/教培机构品牌词（曾触发涉嫌假冒/盗版删品）
+        r2 = self.c.check("【秒发】27考研计算机408全套 王道", mode="strict")
+        self.assertEqual(r2.risk_level, "RED")
+        self.assertTrue(r2.blocked)
+        # 规范新增高危词：第三方AI账号/代充、翻墙VPN、站外链接/二维码
+        for bad in (
+            "ChatGPT账号代充共享",
+            "高速翻墙VPN工具",
+            "扫码加微信群二维码",
+            "详情见 https://example.com",
+            "接码平台短信验证源码",
+        ):
+            r = self.c.check(bad, mode="strict")
+            self.assertEqual(r.risk_level, "RED", f"Expected RED for: {bad}")
+            self.assertTrue(r.blocked)

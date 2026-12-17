@@ -35,20 +35,22 @@ CardThemeLiteral = Literal[
 CoverModeLiteral = Literal["provided", "template_card", "ai_card", "gemini_raw"]
 DEFAULT_FOOTER = "电子学习参考资料，拍下后自动发送网盘链接，发出后不支持无理由退换，有疑问欢迎留言咨询。"
 DEFAULT_TITLE_PROMPT = (
-    "你是闲鱼搜索SEO专家。请把下面的原始商品名改写为高搜索匹配、合规自然的闲鱼商品标题（22~28个汉字）：\n"
-    "1. 前15个字必须放真实买家在闲鱼搜索框常搜的高频词（如：校园表白墙、跑腿小程序、字帖生成器、短视频运营课、网页源码、微信小程序源码、PHP网站源码等）；\n"
+    "你是闲鱼搜索SEO与合规专家。请参考闲鱼上已有且长期正常在售的同品类合规个人卖家标题风格，把下面的原始商品名改写为高搜索匹配、合规自然的闲鱼商品标题（22~28个汉字）：\n"
+    "1. 前15个字必须放真实买家在闲鱼搜索框常搜的高频词（如：校园表白墙、跑腿小程序、字帖生成器、网页源码、微信小程序源码、PHP网站源码等）；\n"
     "2. 坚决删掉无意义的生僻自造品牌代号（如彩纸屋、V2等），也不要在末尾生硬堆砌“学习参考资料”六个字；\n"
     "3. 末尾自然带上买家关心的交付或场景热词（如：完整前后端 / 附部署说明 / 计算机毕设练手 / 实操教程）；\n"
-    "4. 严禁出现赚钱、暴利、破解、外挂、引流等违规词，且严禁出现 OpenAI、ChatGPT、GPT、Claude、Midjourney、Sora、TikTok 等海外敏感品牌词（统一改写为 AI大模型、智能对话、AI绘图、海外短视频等中文中性词）。只输出一行标题本身，不要引号。\n"
+    "4. 严格遵守《闲鱼社区信息发布规范》：严禁出现赚钱、暴利、破解、外挂、自动签到、刷积分、打卡助手、爬虫、VPN、引流/联系方式、考研考公教培机构名（如王道、肖秀荣、粉笔等）及盗版网课/电子书合集词；严禁出现 OpenAI、ChatGPT、GPT、Claude、Midjourney、Sora、Gemini、TikTok 等海外敏感品牌词（统一改写为 AI大模型、智能对话、AI绘图、海外短视频等中文中性词）。只输出一行标题本身，不要引号。\n"
     "原始名称：{raw_title}"
 )
 DEFAULT_DESC_PROMPT = (
-    "为《{title}》写一段像真人个人卖家随手写的闲鱼商品说明（90字内，自然朴实、不堆砌生硬科技黑话），"
-    "不要夸大、不要承诺收益、不要出现联系方式，严禁出现 OpenAI、ChatGPT、GPT、Claude、Midjourney、TikTok 等海外敏感品牌词，结尾加一句：拍下自动发送网盘链接，"
+    "为《{title}》写一段像真人个人卖家随手写的闲鱼商品说明（90字内，参考闲鱼在售合规商品的朴实口吻，不堆砌生硬科技黑话或商家宣传语），"
+    "不要夸大、不要承诺收益、不要出现任何联系方式/网址/二维码/站外引流，严禁出现 OpenAI、ChatGPT、GPT、Claude、Midjourney、Sora、Gemini、TikTok 等海外敏感品牌词，"
+    "严禁出现自动签到、刷积分、挂机脚本、破解版、盗版网课或教培机构名，结尾加一句：拍下自动发送网盘链接，"
     "电子资料发出后不支持无理由退换。补充信息：{extra}\n只输出正文。"
 )
 DEFAULT_CARD_PROMPT = (
     "为资料《{title}》提炼1句不超过9字的极简短标签和2条实在内容清单（每条不超过9字，大白话、去科技感、不喊口号）。"
+    "注意闲鱼会对封面图做OCR审核：严禁出现 OpenAI、ChatGPT、GPT、Claude、Midjourney、Sora、Gemini、破解、外挂、自动签到、刷积分、网课机构名或联系方式。"
     "严格按格式输出，每行一项：\n副标题：xxx\n亮点：xxx\n亮点：xxx"
 )
 
@@ -253,36 +255,53 @@ async def run_pipeline(
     elif report.risk_level == "YELLOW" and config.compliance_mode == "strict":
         warnings.append("包含黄线敏感词（建议开启 template 或 ai 模式自动脱敏）: " + ", ".join(report.yellow_hits))
 
-    # 4. 封面图与可选副图处理
+    # 4. 封面图与可选副图处理（闲鱼会对图片做全量 OCR 审核，所有上屏文案强制脱敏复检）
+    def _sanitize_cover_texts(
+        c_title: str, c_sub: Optional[str], c_bullets: List[str]
+    ) -> tuple[str, Optional[str], List[str]]:
+        if config.compliance_mode == "off":
+            return c_title, c_sub, c_bullets
+        c_report = checker.check(c_title, c_sub or "", *c_bullets, mode=config.compliance_mode)
+        if c_report.blocked:
+            raise ComplianceRejectedError(c_report.red_hits, c_report)
+        safe_title = checker.sanitize(c_title) or c_title
+        safe_sub = (checker.sanitize(c_sub) or c_sub) if c_sub else None
+        safe_bullets = [checker.sanitize(b) or b for b in c_bullets if b and b.strip()]
+        return safe_title, safe_sub, safe_bullets
+
     cover_bytes: Optional[bytes] = None
     secondary_bytes: Optional[bytes] = None
     bullets_for_sec: List[str] = []
+    cover_title = final_title
     cover_source = "provided" if has_images else ""
     if config.cover_mode == "template_card":
+        cover_title, _, _ = _sanitize_cover_texts(final_title, None, [])
         cover_bytes = await asyncio.to_thread(
-            cover_generator.render_card, final_title, None, None, config.card_theme
+            cover_generator.render_card, cover_title, None, None, config.card_theme
         )
         cover_source = "template_card"
     elif config.cover_mode == "ai_card":
         sub, bullets = await _extract_card_copy(ai_async, final_title, warnings)
+        cover_title, sub, bullets = _sanitize_cover_texts(final_title, sub, bullets)
         bullets_for_sec = bullets
         cover_bytes = await asyncio.to_thread(
-            cover_generator.render_card, final_title, sub, bullets, config.card_theme
+            cover_generator.render_card, cover_title, sub, bullets, config.card_theme
         )
         cover_source = "ai_card"
     elif config.cover_mode == "gemini_raw":
         sub, bullets = await _extract_card_copy(ai_async, final_title, warnings)
+        cover_title, sub, bullets = _sanitize_cover_texts(final_title, sub, bullets)
         bullets_for_sec = bullets
         if defer_gemini_cover:
             # 省额度水位线缓冲：先渲染本地兜底卡片标记为 gemini_pending，排到水位线窗口时再按需调 Gemini
             cover_bytes = await asyncio.to_thread(
-                cover_generator.render_card, final_title, sub, bullets, config.card_theme
+                cover_generator.render_card, cover_title, sub, bullets, config.card_theme
             )
             cover_source = "gemini_pending"
             warnings.append("已达 Gemini 封面缓冲水位线，当前先保存本地卡片兜底，排期临近时自动补生成 Gemini 海报")
         else:
             poster_prompt = build_gemini_cover_prompt(
-                final_title, sub, bullets, config.card_theme, custom_template=config.cover_prompt_template
+                cover_title, sub, bullets, config.card_theme, custom_template=config.cover_prompt_template
             )
             gen_fn = gemini_fn or generate_gemini_cover
             try:
@@ -291,19 +310,20 @@ async def run_pipeline(
             except GeminiBridgeUnavailableError as exc:
                 warnings.append(f"本机 Gemini 生图桥接暂未就绪，已先保存本地卡片并在桥接恢复后自动升级: {exc}")
                 cover_bytes = await asyncio.to_thread(
-                    cover_generator.render_card, final_title, sub, bullets, config.card_theme
+                    cover_generator.render_card, cover_title, sub, bullets, config.card_theme
                 )
                 cover_source = "gemini_pending"
             except Exception as exc:
                 warnings.append(f"Gemini 海报生图异常，已自动降级为本地知识卡片封面: {exc}")
                 cover_bytes = await asyncio.to_thread(
-                    cover_generator.render_card, final_title, sub, bullets, config.card_theme
+                    cover_generator.render_card, cover_title, sub, bullets, config.card_theme
                 )
                 cover_source = "ai_card"
 
     if config.append_delivery_card:
+        safe_sec_title, _, safe_sec_bullets = _sanitize_cover_texts(cover_title, None, bullets_for_sec)
         secondary_bytes = await asyncio.to_thread(
-            cover_generator.render_delivery_card, final_title, bullets_for_sec or None, config.card_theme
+            cover_generator.render_delivery_card, safe_sec_title, safe_sec_bullets or None, config.card_theme
         )
 
     return PipelineResult(

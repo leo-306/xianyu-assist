@@ -89,7 +89,7 @@ const AccountList: React.FC = () => {
     max_bargain_rounds: 3,
     context_enabled: true,
     context_message_limit: 12,
-    context_expire_minutes: 120,
+    context_expire_minutes: 1440,
     custom_prompts: '',
   });
   const [saving, setSaving] = useState(false);
@@ -380,7 +380,7 @@ const AccountList: React.FC = () => {
         max_bargain_rounds: settings.max_bargain_rounds ?? 3,
         context_enabled: settings.context_enabled ?? true,
         context_message_limit: settings.context_message_limit ?? 12,
-        context_expire_minutes: settings.context_expire_minutes ?? 120,
+        context_expire_minutes: settings.context_expire_minutes ?? 1440,
         custom_prompts: settings.custom_prompts ?? '',
       });
     } catch (e) {
