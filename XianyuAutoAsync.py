@@ -1502,6 +1502,50 @@ class XianyuLive:
         }
         return isinstance(message, str) and message.strip() in auto_delivery_messages
 
+    @staticmethod
+    def _is_platform_ai_assistant_message(
+        message_1: dict,
+        message_10: dict,
+        send_user_name: str = "",
+        send_user_id: str = "",
+    ) -> bool:
+        """识别闲鱼官方智能助手/AI Bot（如“鱼卖卖”/“鱼小蜜”），彻底跳过避免互相循环回复。"""
+        uid = str(send_user_id or "").strip()
+        if uid in {"2222318417312"}:
+            return True
+
+        name = str(send_user_name or "").strip()
+        blocked_names = ("鱼卖卖", "鱼买买", "鱼小蜜", "闲鱼小蜜", "闲鱼客服", "闲鱼官方", "卖家助理")
+        if name and any(keyword in name for keyword in blocked_names):
+            return True
+
+        if isinstance(message_10, dict):
+            # sessionType=57 为闲鱼官方 AI 助理专属会话
+            if str(message_10.get("sessionType") or "").strip() == "57":
+                return True
+            biz_tag = str(message_10.get("bizTag") or "")
+            if "AI_BOT:" in biz_tag or "卖家agent" in biz_tag:
+                return True
+            ext_raw = str(message_10.get("extJson") or "")
+            if ext_raw:
+                try:
+                    ext_obj = json.loads(ext_raw)
+                    if isinstance(ext_obj, dict) and str(ext_obj.get("tag") or "").lower() == "ai":
+                        return True
+                except Exception:
+                    if '"tag":"ai"' in ext_raw or '"tag": "ai"' in ext_raw:
+                        return True
+
+        if isinstance(message_1, dict):
+            msg_6 = message_1.get("6")
+            if isinstance(msg_6, dict):
+                msg_6_3 = msg_6.get("3")
+                if isinstance(msg_6_3, dict):
+                    card_raw = str(msg_6_3.get("5") or "")
+                    if "idle.ai.apps" in card_raw or "merchant.agent.chat" in card_raw:
+                        return True
+        return False
+
     def _is_system_or_order_event(self, message: str) -> bool:
         """统一识别需要绕过普通自动回复链路的系统和订单事件。"""
         try:
@@ -10607,7 +10651,13 @@ class XianyuLive:
             # 格式化消息时间
             msg_time = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(create_time/1000))
 
-
+            # 拦截闲鱼官方智能助手/AI Bot（如“鱼卖卖”），不通知也不自动回复，防止互相无限循环
+            if self._is_platform_ai_assistant_message(message_1, message_10, send_user_name, send_user_id):
+                logger.info(
+                    f"[{msg_time}] 【{self.cookie_id}】忽略平台智能助手消息: "
+                    f"{send_user_name} (ID: {send_user_id}, sessionType={message_10.get('sessionType')})"
+                )
+                return
 
             # 判断消息方向
             if send_user_id == self.myid:
