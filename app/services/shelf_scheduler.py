@@ -114,7 +114,53 @@ class ShelfScheduler:
         self._gemini_backoff_until: float = 0.0
         self._gemini_consecutive_failures: int = 0
         self._last_gemini_call_at: float = 0.0
+        self._offline_backoff_until: Dict[str, float] = {}
+        self._offline_cookie_snapshot: Dict[str, str] = {}
         self._task: Optional[asyncio.Task] = None
+
+    def _is_account_offline_cooled(self, cookie_id: str) -> bool:
+        """账号掉线后在冷却期内暂停调度；若 Cookie 已更新则立即解除冷却。"""
+        until = self._offline_backoff_until.get(cookie_id, 0.0)
+        if time.time() >= until:
+            return False
+        current_cookie = str(self.db.get_cookie(cookie_id) or "")
+        if current_cookie and current_cookie != self._offline_cookie_snapshot.get(cookie_id, ""):
+            self._offline_backoff_until.pop(cookie_id, None)
+            self._offline_cookie_snapshot.pop(cookie_id, None)
+            logger.info(f"检测到账号 {cookie_id} Cookie 已更新，解除离线冷却")
+            return False
+        return True
+
+    def _mark_account_offline(self, cookie_id: str, cooldown_sec: int = 1800) -> None:
+        self._offline_backoff_until[cookie_id] = time.time() + cooldown_sec
+        self._offline_cookie_snapshot[cookie_id] = str(self.db.get_cookie(cookie_id) or "")
+
+    async def _record_gemini_failure(self, cookie_id: str, entry_id: Any, exc: Exception) -> Dict[str, Any]:
+        if isinstance(exc, GeminiBridgeUnavailableError):
+            self._gemini_backoff_until = time.time() + 900
+            logger.warning(f"本机 auto-chat 未在线，Gemini 生图暂停 15 分钟 (#{entry_id}): {exc}")
+            return {"deferred": str(exc), "cooldown_minutes": 15}
+        self._gemini_consecutive_failures += 1
+        backoff_steps = (900, 3600, 21600)  # 15m -> 60m -> 6h 熔断防堆积未关闭标签页
+        cooldown_sec = backoff_steps[min(self._gemini_consecutive_failures - 1, len(backoff_steps) - 1)]
+        self._gemini_backoff_until = time.time() + cooldown_sec
+        logger.warning(
+            f"Gemini 封面生成 #{entry_id} 连续第 {self._gemini_consecutive_failures} 次未完成"
+            f"（冷却 {cooldown_sec // 60} 分钟）: {exc}"
+        )
+        if self._gemini_consecutive_failures >= 3:
+            await self._notify_ops(
+                cookie_id,
+                "gemini_cover_failed",
+                "Gemini 自动生图连续失败，已熔断暂停 6 小时",
+                f"连续失败 {self._gemini_consecutive_failures} 次，最近错误：{exc}\n"
+                "请检查 Chrome「自动下载」权限、Gemini 额度或 auto-chat 插件状态。",
+            )
+        return {
+            "retry_later": str(exc),
+            "consecutive_failures": self._gemini_consecutive_failures,
+            "cooldown_minutes": cooldown_sec // 60,
+        }
 
     def _get_gemini_lock(self) -> asyncio.Lock:
         loop = asyncio.get_running_loop()
@@ -218,21 +264,43 @@ class ShelfScheduler:
         e = self._pick_ready_candidate(cookie_id, cfg)
         if not e:
             return None
+        gemini_failed_or_cooled = time.time() < self._gemini_backoff_until
         if (
             cfg.get("gemini_auto_replenish")
             and e.get("cover_source") == "gemini_pending"
-            and time.time() >= self._gemini_backoff_until
+            and not gemini_failed_or_cooled
         ):
             try:
                 async with self._get_gemini_lock():
                     self._last_gemini_call_at = time.time()
                     await upgrade_catalog_gemini_cover(self.store, self.db, e["id"])
+                self._gemini_consecutive_failures = 0
                 e = self.store.get_catalog_entry(e["id"]) or e
             except Exception as exc:
+                gemini_failed_or_cooled = True
+                await self._record_gemini_failure(cookie_id, e["id"], exc)
                 logger.warning(f"货盘 #{e['id']} 发布前即时生成 Gemini 海报未就绪，自动使用本地兜底卡片上架: {exc}")
+
+        override_pipeline: Optional[Dict[str, Any]] = None
+        if gemini_failed_or_cooled and not e.get("prepared_title"):
+            # 避免未预制条目在 publish_prepared_catalog_entry -> run_pipeline 中二次调用 Gemini 生图
+            try:
+                base_cfg = resolve_pipeline_config(
+                    self.store, e.get("profile_id") or cfg.get("profile_id"), e.get("pipeline")
+                )
+                if base_cfg.cover_mode == "gemini_raw":
+                    override_pipeline = {**(e.get("pipeline") or {}), "cover_mode": "template_card"}
+            except Exception:
+                pass
+
         try:
             out = await publish_prepared_catalog_entry(
-                self.lifecycle, self.store, self.db, e, fallback_profile_id=cfg.get("profile_id")
+                self.lifecycle,
+                self.store,
+                self.db,
+                e,
+                fallback_profile_id=cfg.get("profile_id"),
+                override_pipeline=override_pipeline,
             )
             self.store.update_catalog_status(e["id"], "published", out["item_id"])
             # 下次发布附加 0~600 秒随机抖动，避免固定间隔机械感
@@ -281,32 +349,8 @@ class ShelfScheduler:
                     f"Gemini 封面缓冲池已补充 #{nxt['id']}（当前水位 {new_cnt}/{buffer_limit}）"
                 )
                 return {"upgraded_catalog_id": nxt["id"], "gemini_ready_count": new_cnt, "buffer_limit": buffer_limit}
-            except GeminiBridgeUnavailableError as exc:
-                self._gemini_backoff_until = time.time() + 900
-                logger.debug(f"本机 auto-chat 未在线，Gemini 缓冲补充暂停 15 分钟: {exc}")
-                return {"deferred": str(exc)}
-            except GeminiCoverError as exc:
-                self._gemini_consecutive_failures += 1
-                backoff_steps = (900, 3600, 21600)  # 15m -> 60m -> 6h 熔断防堆积未关闭标签页
-                cooldown_sec = backoff_steps[min(self._gemini_consecutive_failures - 1, len(backoff_steps) - 1)]
-                self._gemini_backoff_until = time.time() + cooldown_sec
-                logger.warning(
-                    f"补充 Gemini 封面 #{nxt['id']} 连续第 {self._gemini_consecutive_failures} 次未完成"
-                    f"（冷却 {cooldown_sec // 60} 分钟）: {exc}"
-                )
-                if self._gemini_consecutive_failures >= 3:
-                    await self._notify_ops(
-                        cookie_id,
-                        "gemini_cover_failed",
-                        "Gemini 自动生图连续失败，已熔断暂停 6 小时",
-                        f"连续失败 {self._gemini_consecutive_failures} 次，最近错误：{exc}\n"
-                        "请检查 Chrome「自动下载」权限、Gemini 额度或未关闭标签页。",
-                    )
-                return {
-                    "retry_later": str(exc),
-                    "consecutive_failures": self._gemini_consecutive_failures,
-                    "cooldown_minutes": cooldown_sec // 60,
-                }
+            except (GeminiBridgeUnavailableError, GeminiCoverError) as exc:
+                return await self._record_gemini_failure(cookie_id, nxt["id"], exc)
 
     def find_stale_items(self, cookie_id: str, days: int) -> List[Dict[str, Any]]:
         """检测上架满 N 天、无订单记录且近期 N 天内无咨询消息活动的在售商品。"""
@@ -421,6 +465,9 @@ class ShelfScheduler:
         report: Dict[str, Any] = {}
         for cookie_id in list(self.get_config()["accounts"].keys()):
             cfg = self.account_cfg(cookie_id)
+            if self._is_account_offline_cooled(cookie_id):
+                report[cookie_id] = {"paused_by_offline_cooldown": True}
+                continue
             try:
                 if self.due_for_publish(cookie_id, cfg, now):
                     report[cookie_id] = await self.publish_next(cookie_id, cfg)
@@ -465,8 +512,11 @@ class ShelfScheduler:
                 report[cookie_id] = {"paused_by_risk": str(exc)}
                 await self._notify_ops(cookie_id, "risk_blocked", "闲鱼账号触发风控熔断", str(exc))
             except AccountOfflineError as exc:
-                logger.warning(f"调度器暂停发布（账号 {cookie_id} Cookie 需重新登录，待发池保持 ready）: {exc}")
-                report[cookie_id] = {"paused_by_offline": str(exc)}
+                self._mark_account_offline(cookie_id, cooldown_sec=1800)
+                logger.warning(
+                    f"调度器暂停发布（账号 {cookie_id} Cookie 需重新登录，冷却 30 分钟，待发池保持 ready）: {exc}"
+                )
+                report[cookie_id] = {"paused_by_offline": str(exc), "cooldown_minutes": 30}
                 await self._notify_ops(cookie_id, "cookie_offline", "闲鱼 Cookie 已掉线", str(exc))
             except Exception as exc:
                 logger.error(f"调度器处理账号 {cookie_id} 异常: {exc}")
