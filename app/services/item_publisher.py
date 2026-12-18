@@ -444,15 +444,27 @@ async def publish_prepared_catalog_entry(
         }
         return await create_item(lifecycle, store, db, req)
 
+    images: List[str] = []
+    cover_path = entry.get("prepared_cover_path") or ""
+    if cover_path and os.path.isfile(cover_path):
+        images.append(cover_path)
+    if entry.get("image_url"):
+        images.append(entry["image_url"])
+
+    effective_pipeline = dict(override_pipeline or entry.get("pipeline") or {})
+    if cover_path and os.path.isfile(cover_path) and "cover_mode" not in (override_pipeline or {}):
+        # 已有预制封面图（如 gemini_ready 落盘文件）时直接复用，严禁在 run_pipeline 中重复调用 Gemini 生图
+        effective_pipeline["cover_mode"] = "provided"
+
     req = {
         "cookie_id": entry["cookie_id"],
         "publish_immediately": True,
         "title": entry["raw_title"],
         "description": entry.get("description") or "",
         "price": entry["price"],
-        "images": [entry["image_url"]] if entry.get("image_url") else [],
+        "images": images,
         "profile_id": entry.get("profile_id") or fallback_profile_id,
-        "pipeline": override_pipeline or entry.get("pipeline"),
+        "pipeline": effective_pipeline or None,
         "delivery_bind": {
             "enabled": bool(entry.get("delivery_content")),
             "content": entry.get("delivery_content") or "",

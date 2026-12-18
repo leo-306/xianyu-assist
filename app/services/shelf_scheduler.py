@@ -119,20 +119,19 @@ class ShelfScheduler:
         self._task: Optional[asyncio.Task] = None
 
     def _is_account_offline_cooled(self, cookie_id: str) -> bool:
-        """账号掉线后在冷却期内暂停调度；若 Cookie 已更新则立即解除冷却。"""
-        until = self._offline_backoff_until.get(cookie_id, 0.0)
-        if time.time() >= until:
+        """账号掉线后暂停调度，直到数据库中的 Cookie 更新才自动恢复（避免反复白烧 Gemini 生图）。"""
+        if cookie_id not in self._offline_cookie_snapshot:
             return False
         current_cookie = str(self.db.get_cookie(cookie_id) or "")
         if current_cookie and current_cookie != self._offline_cookie_snapshot.get(cookie_id, ""):
             self._offline_backoff_until.pop(cookie_id, None)
             self._offline_cookie_snapshot.pop(cookie_id, None)
-            logger.info(f"检测到账号 {cookie_id} Cookie 已更新，解除离线冷却")
+            logger.info(f"检测到账号 {cookie_id} Cookie 已更新，自动恢复调度")
             return False
         return True
 
-    def _mark_account_offline(self, cookie_id: str, cooldown_sec: int = 1800) -> None:
-        self._offline_backoff_until[cookie_id] = time.time() + cooldown_sec
+    def _mark_account_offline(self, cookie_id: str) -> None:
+        self._offline_backoff_until[cookie_id] = float("inf")
         self._offline_cookie_snapshot[cookie_id] = str(self.db.get_cookie(cookie_id) or "")
 
     async def _record_gemini_failure(self, cookie_id: str, entry_id: Any, exc: Exception) -> Dict[str, Any]:
@@ -512,11 +511,11 @@ class ShelfScheduler:
                 report[cookie_id] = {"paused_by_risk": str(exc)}
                 await self._notify_ops(cookie_id, "risk_blocked", "闲鱼账号触发风控熔断", str(exc))
             except AccountOfflineError as exc:
-                self._mark_account_offline(cookie_id, cooldown_sec=1800)
+                self._mark_account_offline(cookie_id)
                 logger.warning(
-                    f"调度器暂停发布（账号 {cookie_id} Cookie 需重新登录，冷却 30 分钟，待发池保持 ready）: {exc}"
+                    f"调度器暂停发布（账号 {cookie_id} Cookie 需重新登录，在重新扫码更新 Cookie 前暂停调度，待发池保持 ready）: {exc}"
                 )
-                report[cookie_id] = {"paused_by_offline": str(exc), "cooldown_minutes": 30}
+                report[cookie_id] = {"paused_by_offline": str(exc), "awaiting_cookie_refresh": True}
                 await self._notify_ops(cookie_id, "cookie_offline", "闲鱼 Cookie 已掉线", str(exc))
             except Exception as exc:
                 logger.error(f"调度器处理账号 {cookie_id} 异常: {exc}")
